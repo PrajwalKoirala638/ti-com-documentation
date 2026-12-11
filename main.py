@@ -3,343 +3,480 @@
 Run:
     python main.py
 
-Run it again to resume. Searches and links older than REFRESH_AFTER_DAYS are
-checked again, so a monthly run picks up new documents and revisions.
+Run it again to resume. A saved PDF is never requested again. Search results older
+than REFRESH_AFTER_DAYS are read again to find newly listed documents.
 """
 
-import hashlib  # Computes SHA-256 checksums so each saved file can be identified.
-import json  # Writes the Chromium preference file, which is JSON.
-import logging  # Prints progress and errors to the console.
-import mimetypes  # Guesses a file's content type from its name.
-import os  # Sets the environment variable for Playwright's own logging.
-import re  # Pattern matching for addresses and filenames.
-import sqlite3  # The built-in database that stores all progress.
-import sys  # Gives access to console output and the process exit code.
-import tempfile  # Creates throwaway folders for the browser profile.
-import time  # Used for timestamps, deadlines and retry pauses.
-from contextlib import (
-    contextmanager,
-)  # Turns a function into a "with" block, used for transactions.
-from enum import (
-    IntEnum,
-)  # Named numbers, so statuses take little space but stay readable.
-from pathlib import Path  # File and folder paths that work on any operating system.
-from urllib.parse import (
-    unquote,
-    urljoin,
-    urlsplit,
-    urlunsplit,
-)  # Splits, joins and decodes web addresses.
+import asyncio  # Puts a time limit on Playwright calls that have none.
+import hashlib  # SHA-256 checksums.
+import json  # Writes the Chromium preference file.
+import logging  # Console logging.
+import mimetypes  # Guesses file types from names.
+import os  # Restarts the program in place.
+import re  # Pattern matching.
+import shutil  # Checks free disk space.
+import signal  # Handles the "terminate" request from the operating system.
+import socket  # Tests whether the network is back.
+import sqlite3  # Progress database.
+import sys  # Console stream and exit code.
+import tempfile  # Temporary browser profiles.
+import threading  # Runs the watchdog beside the scraper.
+import time  # Timestamps and pauses.
+from contextlib import contextmanager  # Builds the transaction helper.
+from enum import IntEnum  # Named status numbers.
+from pathlib import Path  # File paths.
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit  # Web address handling.
 
-from playwright.sync_api import (
-    Download,
-    Page,
-    sync_playwright,
-)  # The browser types and the function that starts Playwright.
-from playwright.sync_api import (
-    Error as PlaywrightError,
-)  # Playwright's general error, renamed so its source is clear.
+from playwright.sync_api import Download, Page, sync_playwright  # Browser automation.
+from playwright.sync_api import Error as PlaywrightError  # Playwright's general error.
 from playwright.sync_api import (
     TimeoutError as PlaywrightTimeoutError,
-)  # Playwright's timeout error, renamed to avoid Python's own TimeoutError.
+)  # Playwright's timeout error.
 
-SCRIPT_DIRECTORY = (
-    Path(__file__).resolve().parent
-)  # The folder holding this script, so it can be run from anywhere.
-START_PAGE_URL = "https://www.ti.com/technical-documents/techdoc"  # The TI page that contains the search form.
+SCRIPT_DIRECTORY = Path(__file__).resolve().parent  # Files stay beside the script.
+START_PAGE_URL = "https://www.ti.com/technical-documents/techdoc"  # Search form.
 RESULTS_URL_TEMPLATE = (
     START_PAGE_URL
-    + "/results?viewType=mostuseful&rootFamilyId={0}&familyId={0}&docCategoryId={1}&litCount=all"
-)  # Address of the complete results, used when the View All link is unavailable.
-STORED_URL_PREFIX = "https://www.ti.com"  # Common start of TI addresses, removed before saving to shrink the database.
-ALLOWED_DOMAIN = "ti.com"  # Links outside this domain are ignored.
-DOCUMENT_URL_SCHEME = "https"  # Extracted links are always converted to HTTPS.
-DOCUMENT_LINK_SELECTOR = (
-    'a[href*="/lit/"]'  # Finds every link that points into TI's literature section.
-)
+    + "/results?viewType=mostuseful&rootFamilyId={0}&familyId={2}&docCategoryId={1}&litCount=all"
+)  # Complete results in one load.
+STORED_URL_PREFIX = "https://www.ti.com"  # Removed from stored addresses to save space.
+ALLOWED_DOMAIN = "ti.com"  # Links elsewhere are ignored.
+LOGIN_HOST = "login.ti.com"  # Reaching this host means the file is restricted.
+DOCUMENT_URL_SCHEME = "https"  # Scheme for extracted links.
+DOCUMENT_LINK_SELECTOR = 'a[href*="/lit/"]'  # Literature links.
 DATABASE_PATH = (
     SCRIPT_DIRECTORY / "ti_techdoc_catalog.sqlite3"
-)  # The one database file that holds all progress.
-DOWNLOAD_DIRECTORY = (
-    SCRIPT_DIRECTORY / "PDFs"
-)  # All PDF files are saved in this folder.
-RUN_HEADLESS = False  # False shows the browser; TI may reject a hidden one.
+)  # The single database file.
+DOWNLOAD_DIRECTORY = SCRIPT_DIRECTORY / "PDFs"  # Saved PDFs.
+RUN_HEADLESS = False  # A visible browser is blocked less often.
+MAXIMUM_TIMEOUT_SECONDS = 180  # No single wait is longer than three minutes.
 PAGE_TIMEOUT_MILLISECONDS = (
-    90_000  # Longest wait for an ordinary page action (90 seconds).
+    MAXIMUM_TIMEOUT_SECONDS * 1000
+)  # Navigation and element limit.
+DOWNLOAD_START_TIMEOUT_SECONDS = 90  # Limit for a link to produce a download.
+FIRST_RESULT_TIMEOUT_MILLISECONDS = 30_000  # No link by then means no results.
+REFRESH_AFTER_DAYS = 28  # Age at which search results are read again.
+EMPTY_REFRESH_AFTER_DAYS = (
+    1  # Empty results are doubted sooner, in case the page was broken.
 )
-DOWNLOAD_TIMEOUT_MILLISECONDS = 60_000  # Longest wait for a download to begin.
-FIRST_RESULT_TIMEOUT_MILLISECONDS = (
-    30_000  # If no link appears in this time, the search has no results.
+MAXIMUM_ATTEMPTS = 3  # Same tab, then a new tab, then a new browser.
+MAXIMUM_CONSECUTIVE_FAILURES = 15  # Stop if everything is failing.
+DOCUMENTS_PER_BROWSER = 200  # Restart regularly to release memory.
+PAUSE_BETWEEN_DOCUMENTS_SECONDS = 1  # Avoid hammering the website.
+MINIMUM_FREE_BYTES = 500_000_000  # Stop before the disk fills.
+MAXIMUM_NETWORK_WAITS = 12  # How long an outage is tolerated.
+MAXIMUM_ERROR_LENGTH = 200  # Keeps stored messages short.
+STALL_LIMIT_SECONDS = 600  # Silence this long means the program is frozen.
+MAXIMUM_PROCESS_RESTARTS = 5  # Prevents an endless restart loop.
+RESTART_COUNT_VARIABLE = (
+    "TI_SCRAPER_RESTART_COUNT"  # Carries the count across restarts.
 )
-RESULTS_TIMEOUT_SECONDS = 180  # Longest wait for a large result list to finish loading.
-MAXIMUM_ATTEMPTS = 3  # How many times a failing page or document is tried.
-MAXIMUM_CONSECUTIVE_FAILURES = (
-    15  # This many failures in a row means something is badly wrong, so stop.
-)
-MAXIMUM_ERROR_LENGTH = 200  # Error messages are cut to this length to save space.
-REFRESH_AFTER_DAYS = (
-    28  # Searches and links older than this are checked again, about monthly.
-)
 
 
-class DownloadStatus(IntEnum):  # The possible states of one document link.
-    DISCOVERED = 0  # Seen on a results page but not processed yet.
-    DOWNLOADED = 1  # The PDF is saved on disk.
-    SKIPPED_NON_PDF = 2  # The link is a ZIP, web page or other non-PDF asset.
-    SKIPPED_DUPLICATE = 3  # Another link already saved this exact file.
-    FAILED = 4  # A temporary problem; it will be tried again.
-    UNAVAILABLE = 5  # The website says it no longer exists.
+class DownloadStatus(IntEnum):  # State of one document link.
+    DISCOVERED = 0  # Found but not processed.
+    DOWNLOADED = 1  # Saved on disk.
+    SKIPPED_NON_PDF = 2  # Not a PDF.
+    SKIPPED_DUPLICATE = 3  # Another link saved the same file.
+    FAILED = 4  # Temporary problem.
+    SKIPPED_UNAVAILABLE = 5  # Needs a login, or was removed.
 
 
-class CombinationStatus(
-    IntEnum
-):  # The possible states of one product group and document type search.
-    IN_PROGRESS = 1  # Started; a run stopped here will redo it.
-    COMPLETED = 2  # Every document was handled.
-    EMPTY = 3  # The search returned nothing.
-    FAILED = 4  # Something failed, so the next run repeats it.
+class CombinationStatus(IntEnum):  # State of one product group and document type.
+    IN_PROGRESS = 1  # Links recorded, downloads unfinished.
+    COMPLETED = 2  # Finished.
+    EMPTY = 3  # No results.
+    FAILED = 4  # Something must be retried.
 
 
-TABLE_STATEMENTS = [  # The SQL that builds the database, run one statement at a time.
-    "CREATE TABLE IF NOT EXISTS product_groups (root_family_id INTEGER PRIMARY KEY, product_group_name TEXT NOT NULL)",  # Maps each product group number to its name.
-    "CREATE TABLE IF NOT EXISTS document_types (doc_category_id INTEGER PRIMARY KEY, document_type_name TEXT NOT NULL)",  # Maps each document type number to its name.
-    """CREATE TABLE IF NOT EXISTS combination_runs (  -- One row of progress for each search.
-        root_family_id INTEGER NOT NULL REFERENCES product_groups,  -- Product group; must exist in product_groups.
-        doc_category_id INTEGER NOT NULL REFERENCES document_types,  -- Document type; must exist in document_types.
-        status INTEGER NOT NULL CHECK (status BETWEEN 1 AND 4),  -- A CombinationStatus number; other values are rejected.
-        total_links_found INTEGER NOT NULL DEFAULT 0,  -- How many links the search returned.
-        last_updated_at INTEGER NOT NULL,  -- Seconds since 1970; decides when to search again.
-        PRIMARY KEY (root_family_id, doc_category_id)) WITHOUT ROWID""",  # One row per pair, stored without a hidden extra key to save space.
-    """CREATE TABLE IF NOT EXISTS documents (  -- One row for each unique link.
-        document_id INTEGER PRIMARY KEY,  -- Small number that other tables use instead of the long address.
-        extracted_url TEXT NOT NULL UNIQUE,  -- The link from the results page; UNIQUE stops repeats.
-        resolved_pdf_url TEXT,  -- Where the link finally led, without the query string.
-        normalized_filename TEXT UNIQUE,  -- Name inside PDFs/; UNIQUE stops two files sharing it.
-        content_type TEXT,  -- Recorded for non-PDF files only.
-        file_size_bytes INTEGER,  -- Used to notice a truncated or replaced file.
-        sha256_checksum BLOB,  -- Checksum stored as 32 raw bytes instead of 64 characters.
-        download_status INTEGER NOT NULL CHECK (download_status BETWEEN 0 AND 5),  -- A DownloadStatus number; other values are rejected.
-        error_message TEXT,  -- Short description of the last problem.
-        updated_at INTEGER NOT NULL)""",  # Seconds since 1970; decides when to check the link again.
-    """CREATE TABLE IF NOT EXISTS document_categories_map (  -- Records every search in which each document appeared.
-        document_id INTEGER NOT NULL REFERENCES documents ON DELETE CASCADE,  -- The document; its rows are removed if it is deleted.
-        root_family_id INTEGER NOT NULL REFERENCES product_groups,  -- The product group it appeared under.
-        doc_category_id INTEGER NOT NULL REFERENCES document_types,  -- The document type it appeared under.
-        PRIMARY KEY (document_id, root_family_id, doc_category_id)) WITHOUT ROWID""",  # The three values together are unique, so nothing is recorded twice.
-    "CREATE INDEX IF NOT EXISTS documents_by_resolved_url ON documents(resolved_pdf_url) WHERE resolved_pdf_url IS NOT NULL",  # Speeds up finding links that lead to the same file.
-]  # End of the table statements.
+TABLE_STATEMENTS = [  # Database layout, created only when missing.
+    "CREATE TABLE IF NOT EXISTS product_groups (root_family_id INTEGER PRIMARY KEY, product_group_name TEXT NOT NULL)",  # Group names.
+    "CREATE TABLE IF NOT EXISTS document_types (doc_category_id INTEGER PRIMARY KEY, document_type_name TEXT NOT NULL)",  # Type names.
+    """CREATE TABLE IF NOT EXISTS catalog_options (  -- Cached dropdown lists.
+        parent_id INTEGER NOT NULL,  -- 0 for product groups, otherwise the group.
+        option_id INTEGER NOT NULL,  -- Number used by TI.
+        option_name TEXT NOT NULL,  -- Visible text.
+        position INTEGER NOT NULL,  -- Dropdown order.
+        discovered_at INTEGER NOT NULL,  -- When it was read.
+        PRIMARY KEY (parent_id, option_id)) WITHOUT ROWID""",  # One row per choice.
+    """CREATE TABLE IF NOT EXISTS combination_runs (  -- Progress per search.
+        root_family_id INTEGER NOT NULL REFERENCES product_groups,  -- Group.
+        doc_category_id INTEGER NOT NULL REFERENCES document_types,  -- Type.
+        status INTEGER NOT NULL CHECK (status BETWEEN 1 AND 4),  -- CombinationStatus.
+        total_links_found INTEGER NOT NULL DEFAULT 0,  -- Link count.
+        last_updated_at INTEGER NOT NULL,  -- When the search was read.
+        PRIMARY KEY (root_family_id, doc_category_id)) WITHOUT ROWID""",  # One row per pair.
+    """CREATE TABLE IF NOT EXISTS documents (  -- One row per link.
+        document_id INTEGER PRIMARY KEY,  -- Short key.
+        extracted_url TEXT NOT NULL UNIQUE,  -- Link on the results page.
+        resolved_pdf_url TEXT,  -- Final address without query.
+        normalized_filename TEXT UNIQUE,  -- Name in PDFs/.
+        content_type TEXT,  -- Type of a non-PDF.
+        file_size_bytes INTEGER,  -- Size when saved.
+        sha256_checksum BLOB,  -- Checksum.
+        download_status INTEGER NOT NULL CHECK (download_status BETWEEN 0 AND 5),  -- DownloadStatus.
+        error_message TEXT,  -- Why it was skipped or failed.
+        updated_at INTEGER NOT NULL)""",  # Last change.
+    """CREATE TABLE IF NOT EXISTS document_categories_map (  -- Where links appeared.
+        document_id INTEGER NOT NULL REFERENCES documents ON DELETE CASCADE,  -- Document.
+        root_family_id INTEGER NOT NULL REFERENCES product_groups,  -- Group.
+        doc_category_id INTEGER NOT NULL REFERENCES document_types,  -- Type.
+        PRIMARY KEY (document_id, root_family_id, doc_category_id)) WITHOUT ROWID""",  # No repeats.
+    "CREATE INDEX IF NOT EXISTS documents_by_resolved_url ON documents(resolved_pdf_url) WHERE resolved_pdf_url IS NOT NULL",  # Duplicate lookup.
+]  # End of the layout.
 
-logger = logging.getLogger(
-    "ti_catalog_scraper"
-)  # The logger used by every function in this script.
-
-
-class TooManyFailures(Exception):  # Error that ends the whole run early.
-    """Raised when continuing is pointless."""
-
-
-class PermanentDocumentError(
-    Exception
-):  # Error for a document that retrying cannot recover.
-    """The document no longer exists."""
+logger = logging.getLogger("ti_catalog_scraper")  # Application logger.
 
 
-def log_browser_events(context) -> None:  # Reports everything the browser does.
-    context.on(
-        "console",
-        lambda message: logger.debug(
-            "Browser console [%s]: %s", message.type, message.text
-        ),
-    )  # Page messages.
-    context.on(
-        "weberror",
-        lambda web_error: logger.debug("Page script error: %s", web_error.error),
-    )  # Page crashes in JavaScript.
-    context.on(
-        "request",
-        lambda request: logger.debug("Request: %s %s", request.method, request.url),
-    )  # Everything requested.
-    context.on(
-        "response",
-        lambda response: logger.debug("Response: %d %s", response.status, response.url),
-    )  # Every reply.
-    context.on(
-        "requestfailed",
-        lambda request: logger.debug(
-            "Request failed: %s %s", request.url, request.failure
-        ),
-    )  # Network errors.
-
-    def log_page_events(page: Page) -> None:  # Attaches listeners to one tab.
-        logger.debug("Tab opened")  # Record the new tab.
-        page.on(
-            "framenavigated",
-            lambda frame: (
-                logger.debug("URL changed: %s", frame.url)  # Report address changes...
-                if frame == page.main_frame
-                else None
-            ),
-        )  # ...of the main page only.
-        page.on(
-            "download",
-            lambda download: logger.debug("Download event: %s", download.url),
-        )  # A file arrived.
-        page.on(
-            "close", lambda closed_page: logger.debug("Tab closed")
-        )  # The tab went away.
-
-    context.on("page", log_page_events)  # Apply to every new tab.
-    context.on(
-        "close", lambda closed_context: logger.debug("Browser context closed")
-    )  # The browser went away.
+class StopScraping(Exception):  # Ends the run when continuing is pointless or harmful.
+    """The run cannot usefully continue."""
 
 
-class BrowserSession:  # Looks after the browser so one crash does not ruin the run.
-    """Owns Chromium and replaces it if it crashes or is closed."""
+class SkipDocument(Exception):  # A link that must be skipped, not retried.
+    """Login required or document removed."""
 
-    def __init__(
-        self, playwright
-    ) -> None:  # Called when the session object is created.
-        self.playwright = (
-            playwright  # Keeps the Playwright object needed to start browsers.
-        )
-        self.context = None  # No browser has been started yet.
-        self.profile_directory = None  # No temporary profile exists yet.
 
-    def launch(self) -> None:  # Starts a new Chromium browser.
+class RedactingFormatter(logging.Formatter):  # Keeps secrets out of the console.
+    def format(self, record: logging.LogRecord) -> str:  # Called for every log line.
+        text = super().format(record)  # Normal formatting, including tracebacks.
+        text = re.sub(
+            r"(login\.ti\.com[^\s'\"?#]*)[?#][^\s'\"]*", r"\1?[redacted]", text
+        )  # Hide login queries.
+        return re.sub(
+            r"(?i)([?&#](?:access_token|id_token|token|code|state|session\w*|ticket|saml\w*|auth\w*|sig\w*)=)[^&\s'\"]+",  # Secret parameters...
+            r"\1[redacted]",
+            text,
+        )  # ...are replaced.
+
+
+class ActivityHandler(
+    logging.StreamHandler
+):  # Console output that remembers when it last wrote.
+    def __init__(self) -> None:  # Writes to standard output.
+        super().__init__(sys.stdout)  # Console only.
+        self.last_activity = time.monotonic()  # Time of the latest message.
+
+    def emit(self, record: logging.LogRecord) -> None:  # Called for every message.
+        self.last_activity = time.monotonic()  # Progress is being made.
+        super().emit(record)  # Print it.
+
+
+def restart_process(
+    reason: str,
+) -> None:  # Last resort when Playwright itself is dead or frozen.
+    restart_count = (
+        int(os.environ.get(RESTART_COUNT_VARIABLE, "0")) + 1
+    )  # Count this restart.
+    logger.error(
+        "Restarting the whole program (%d/%d): %s",
+        restart_count,
+        MAXIMUM_PROCESS_RESTARTS,
+        reason,
+    )  # Report.
+    if restart_count > MAXIMUM_PROCESS_RESTARTS:  # It is not helping.
+        logger.error("Too many restarts; run the script again later")  # Explain.
+        os._exit(1)  # Exit even if a call is frozen.
+    os.environ[RESTART_COUNT_VARIABLE] = str(restart_count)  # Pass it on.
+    os.execv(
+        sys.executable, [sys.executable, *sys.argv]
+    )  # Start again; SQLite holds the progress.
+
+
+def watch_for_stall(handler: ActivityHandler) -> None:  # Runs in its own thread.
+    while True:  # For the life of the program.
+        time.sleep(min(5, STALL_LIMIT_SECONDS))  # Check periodically.
+        if (
+            time.monotonic() - handler.last_activity > STALL_LIMIT_SECONDS
+        ):  # Nothing has happened for too long.
+            restart_process("no progress; a browser call is frozen")  # Recover.
+
+
+# ----------------------------------------------------------------------------
+# Browser
+# ----------------------------------------------------------------------------
+def run_with_time_limit(
+    playwright_object, awaitable
+):  # Time limit for calls that have no timeout option.
+    try:  # Playwright's sync objects can run one of their own coroutines.
+        return playwright_object._sync(
+            asyncio.wait_for(awaitable, MAXIMUM_TIMEOUT_SECONDS)
+        )  # Internal API, tested with 1.63.
+    except asyncio.TimeoutError as error:  # The limit passed.
+        raise PlaywrightTimeoutError(
+            f"No response within {MAXIMUM_TIMEOUT_SECONDS} seconds"
+        ) from error  # Handle like any timeout.
+
+
+class BrowserSession:  # Owns Playwright, Chromium and the one working tab.
+    def __init__(self) -> None:  # Nothing starts until a page is needed.
+        self.playwright = None  # Driver.
+        self.context = None  # Browser.
+        self.page = None  # The only tab used.
+        self.profile_directory = None  # Temporary profile.
+        self.is_alive = False  # Set false when the browser disappears.
+        self.documents_fetched = 0  # Counts towards the periodic restart.
+
+    def launch(self) -> None:  # Start a clean browser.
+        logger.info("Launching Chromium (headless=%s)", RUN_HEADLESS)  # Report.
         self.profile_directory = tempfile.TemporaryDirectory(
             ignore_cleanup_errors=True
-        )  # A fresh profile folder, so a crashed profile is never reused.
+        )  # Fresh profile.
         preferences_directory = (
             Path(self.profile_directory.name) / "Default"
-        )  # Chromium reads its settings from the "Default" subfolder.
-        preferences_directory.mkdir()  # Create that subfolder.
+        )  # Settings folder.
+        preferences_directory.mkdir()  # Create it.
         preferences = {
             "plugins": {"always_open_pdf_externally": True}
-        }  # This setting makes PDFs download instead of opening in the viewer.
+        }  # Download PDFs, do not display them.
         (preferences_directory / "Preferences").write_text(
             json.dumps(preferences), encoding="utf-8"
-        )  # Save the setting before the browser starts.
-        logger.info(
-            "Launching Chromium (headless=%s)", RUN_HEADLESS
-        )  # Record that the browser is starting.
-        self.context = self.playwright.chromium.launch_persistent_context(  # Start Chromium using the profile folder.
-            self.profile_directory.name, headless=RUN_HEADLESS, accept_downloads=True
-        )  # Choose window visibility and allow downloads.
-        self.context.set_default_timeout(
+        )  # Save it.
+        self.playwright = (
+            sync_playwright().start()
+        )  # New driver, in case the old one died.
+        self.context = (
+            self.playwright.chromium.launch_persistent_context(  # Start Chromium.
+                self.profile_directory.name,
+                headless=RUN_HEADLESS,
+                accept_downloads=True,  # Profile and downloads.
+                timeout=PAGE_TIMEOUT_MILLISECONDS,  # Launch limit.
+                args=["--blink-settings=imagesEnabled=false", "--disable-remote-fonts"],
+            )
+        )  # Skip needless requests.
+        self.context.set_default_timeout(PAGE_TIMEOUT_MILLISECONDS)  # Element limit.
+        self.context.set_default_navigation_timeout(
             PAGE_TIMEOUT_MILLISECONDS
-        )  # Apply the time limit to actions and navigation.
-        log_browser_events(self.context)  # Start reporting browser activity.
+        )  # Page load limit.
+        self.context.on(
+            "close", lambda closed_context: setattr(self, "is_alive", False)
+        )  # Notice disconnects.
+        self.context.on(
+            "request",
+            lambda request: logger.debug("Request: %s %s", request.method, request.url),
+        )  # Log requests.
+        self.context.on(
+            "response",
+            lambda response: logger.debug(
+                "Response: %d %s", response.status, response.url
+            ),
+        )  # Log replies.
+        self.context.on(
+            "requestfailed",
+            lambda request: logger.debug(
+                "Request failed: %s %s", request.url, request.failure
+            ),
+        )  # Log errors.
+        self.context.on(
+            "console",
+            lambda message: logger.debug(
+                "Browser console [%s]: %s", message.type, message.text
+            ),
+        )  # Page messages.
+        self.context.on(
+            "weberror",
+            lambda web_error: logger.debug("Page script error: %s", web_error.error),
+        )  # Script errors.
+        self.is_alive, self.documents_fetched = True, 0  # Ready.
 
-    def new_page(
-        self,
-    ) -> Page:  # Returns a new tab, restarting the browser if necessary.
-        if self.context is not None:  # Is there a browser from earlier?
-            try:  # It may have crashed or been closed since.
-                return self.context.new_page()  # Normal case: open a tab in it.
-            except PlaywrightError as error:  # The browser is no longer usable.
-                logger.warning(
-                    "Browser was lost (%s); relaunching", error
-                )  # Explain why a new one is being started.
-                self.close()  # Clean up the dead browser.
-        self.launch()  # Start a replacement, or the very first browser.
-        return self.context.new_page()  # Open a tab in it.
+    def get_page(self) -> Page:  # Return the working tab, repairing whatever is broken.
+        if self.context is not None and (
+            not self.is_alive or self.documents_fetched >= DOCUMENTS_PER_BROWSER
+        ):  # Dead or old.
+            self.restart(
+                "browser closed" if not self.is_alive else "releasing memory"
+            )  # Replace it.
+        if self.context is None:  # No browser.
+            self.launch()  # Start one.
+        if self.page is None or self.page.is_closed():  # No usable tab.
+            open_pages = [
+                page for page in self.context.pages if not page.is_closed()
+            ]  # Reuse the startup tab.
+            self.page = (
+                open_pages[0] if open_pages else self.context.new_page()
+            )  # Or open one.
+            self.page.on(
+                "crash", lambda crashed_page: setattr(self, "page", None)
+            )  # A crashed tab is replaced and closed next time.
+            self.page.on(
+                "framenavigated",
+                lambda frame: (
+                    logger.debug("URL changed: %s", frame.url)  # Log address changes...
+                    if frame.parent_frame is None
+                    else None
+                ),
+            )  # ...of the main page.
+            logger.debug("Working tab ready")  # Report.
+        for extra_page in self.context.pages:  # Popups waste memory.
+            if extra_page != self.page:  # Not the working tab.
+                logger.debug("Closing extra tab")  # Report.
+                extra_page.close()  # Close it.
+        return self.page  # Give it to the caller.
 
-    def close(self) -> None:  # Closes the browser and deletes its temporary profile.
-        if self.context is not None:  # Is there a browser to close?
-            try:  # Closing a crashed browser can raise an error.
-                self.context.close()  # Close it.
-                logger.info("Chromium closed")  # Record the shutdown.
-            except PlaywrightError:  # It had already gone.
+    def discard_page(
+        self, reason: str
+    ) -> None:  # Forget a bad tab; a new one is opened later.
+        logger.warning("Discarding tab: %s", reason)  # Report.
+        bad_page, self.page = self.page, None  # Forget it first.
+        try:  # It may be unresponsive.
+            if bad_page is not None and not bad_page.is_closed():  # Still open.
+                run_with_time_limit(
+                    bad_page, bad_page._impl_obj.close()
+                )  # Close within the limit.
+        except Exception:  # Closing failed.
+            logger.debug(
+                "Tab could not be closed", exc_info=True
+            )  # A restart will remove it.
+
+    def restart(self, reason: str) -> None:  # Replace the whole browser.
+        logger.warning("Restarting browser: %s", reason)  # Report.
+        self.close()  # The next get_page launches again.
+
+    def close(self) -> None:  # Release everything, even if parts are already dead.
+        if self.context is not None:  # Browser exists.
+            try:  # It may be dead or hung.
+                run_with_time_limit(
+                    self.context, self.context._impl_obj.close()
+                )  # Close it.
+                logger.info("Chromium closed")  # Report.
+            except Exception:  # Any failure.
+                logger.debug("Browser did not close cleanly", exc_info=True)  # Record.
+        if self.playwright is not None:  # Driver exists.
+            try:  # It may be dead.
+                self.playwright.stop()  # Also removes any remaining browser.
+            except Exception:  # Any failure.
                 logger.debug(
-                    "Chromium was already closed", exc_info=True
-                )  # Note it for debugging; nothing else is needed.
-            self.context = None  # Forget the old browser.
-        if self.profile_directory is not None:  # Is there a profile folder?
-            self.profile_directory.cleanup()  # Delete it to free disk space.
-            self.profile_directory = None  # Forget it.
+                    "Playwright did not stop cleanly", exc_info=True
+                )  # Record.
+        if self.profile_directory is not None:  # Profile exists.
+            self.profile_directory.cleanup()  # Delete it.
+        self.playwright = self.context = self.page = self.profile_directory = (
+            None  # Forget everything.
+        )
+        self.is_alive = False  # Nothing is running.
 
 
-@contextmanager  # Lets the function below be used as "with transaction(...)".
-def transaction(
-    connection: sqlite3.Connection,
-):  # Groups several writes so they all happen or none do.
-    connection.execute("BEGIN IMMEDIATE")  # Reserve the database for writing.
-    try:  # Watch for errors in the caller's block.
-        yield  # The caller's statements run here.
-    except BaseException:  # Any error, including Ctrl+C.
-        connection.execute("ROLLBACK")  # Undo every change in this group.
-        raise  # Pass the error on.
-    connection.execute("COMMIT")  # No error, so make the changes permanent.
+def wait_for_network() -> None:  # Pause during an outage.
+    address = urlsplit(START_PAGE_URL)  # Host to test.
+    port = address.port or (443 if address.scheme == "https" else 80)  # Its port.
+    for wait_number in range(1, MAXIMUM_NETWORK_WAITS + 1):  # Bounded.
+        try:  # A bare connection sends no HTTP request.
+            socket.create_connection(
+                (address.hostname, port), timeout=10
+            ).close()  # Can the site be reached?
+            return  # Network is available.
+        except OSError as error:  # Not reachable.
+            pause_seconds = min(
+                15 * wait_number, MAXIMUM_TIMEOUT_SECONDS
+            )  # Wait longer each time.
+            logger.warning(
+                "Network unavailable (%s); waiting %d seconds", error, pause_seconds
+            )  # Report.
+            time.sleep(pause_seconds)  # Wait.
+    raise StopScraping("The network stayed unavailable")  # Give up; progress is saved.
 
 
-def create_tables(
-    connection: sqlite3.Connection,
-) -> None:  # Creates any missing tables and the index.
-    for statement in TABLE_STATEMENTS:  # Go through the SQL statements.
-        connection.execute(statement)  # Run each one.
-
-
-def open_database() -> sqlite3.Connection:  # Opens the database file and prepares it.
-    logger.debug("Opening database %s", DATABASE_PATH)  # Report the file used.
-    connection = sqlite3.connect(
-        DATABASE_PATH, isolation_level=None
-    )  # Open or create the file; transactions are started explicitly.
-    connection.row_factory = sqlite3.Row  # Allows columns to be read by name.
-    connection.set_trace_callback(
-        lambda statement: logger.debug("SQL: %s", statement)
-    )  # Log every statement.
-    for pragma in (
-        "journal_mode = DELETE",
-        "synchronous = FULL",
-        "temp_store = MEMORY",
-    ):  # DELETE mode keeps everything in one file, and FULL protects it in a power cut.
-        connection.execute(f"PRAGMA {pragma}")  # Apply each setting.
-        logger.debug("Applied PRAGMA %s", pragma)  # Record it.
-    connection.execute(
-        "PRAGMA foreign_keys = ON"
-    )  # Reject rows that point to missing records.
-    create_tables(connection)  # Create anything that does not exist yet.
-    return connection  # Give the ready connection to the caller.
-
-
-def close_database(
-    connection: sqlite3.Connection,
-) -> None:  # Shrinks and closes the database.
-    try:  # Shrinking is helpful but optional.
-        connection.execute("VACUUM")  # VACUUM rewrites the file without unused space.
-    except sqlite3.Error:  # For example, the disk is full.
+def recover(
+    session: BrowserSession, attempt_number: int, error: Exception
+) -> None:  # Escalating repair.
+    message = str(error)  # Error text.
+    logger.warning(
+        "Attempt %d/%d failed: %s", attempt_number, MAXIMUM_ATTEMPTS, message
+    )  # Report.
+    logger.debug("Traceback", exc_info=error)  # Details.
+    if (
+        "Connection closed" in message
+    ):  # The Playwright driver died; further calls would freeze.
+        restart_process("lost the Playwright driver")  # Only a new process recovers.
+    if "HTTP 429" in message:  # The site asks for slower requests.
         logger.warning(
-            "Could not compact the database", exc_info=True
-        )  # Report it; the data is still safe.
-    connection.close()  # Close the file.
-    logger.debug("Database closed")  # Confirm.
+            "Rate limited; pausing %d seconds", MAXIMUM_TIMEOUT_SECONDS
+        )  # Report.
+        time.sleep(MAXIMUM_TIMEOUT_SECONDS)  # Back off.
+    if re.search(
+        r"ERR_(INTERNET|NAME_NOT|NETWORK|CONNECTION|TIMED_OUT|ADDRESS)", message
+    ):  # Network trouble.
+        wait_for_network()  # Wait until it returns.
+    if attempt_number >= MAXIMUM_ATTEMPTS:  # No attempts left.
+        return  # Nothing more to prepare.
+    if re.search(r"has been closed|crash", message):  # Browser is gone.
+        session.restart("browser or page was lost")  # Replace it now.
+    elif attempt_number == MAXIMUM_ATTEMPTS - 1:  # Gentle retries did not work.
+        session.restart("repeated failures")  # Last attempt gets a new browser.
+    elif isinstance(error, PlaywrightTimeoutError):  # The tab may be stuck.
+        session.discard_page("timeout")  # Try a new tab.
+    time.sleep(2 * attempt_number)  # Short pause before retrying.
 
 
-def compact_url(
-    full_url: str | None,
-) -> str | None:  # Shortens an address before it is stored or searched.
+# ----------------------------------------------------------------------------
+# Database
+# ----------------------------------------------------------------------------
+@contextmanager  # Used as "with transaction(connection)".
+def transaction(connection: sqlite3.Connection):  # Several writes, all or nothing.
+    connection.execute("BEGIN IMMEDIATE")  # Start.
+    try:  # Caller's writes.
+        yield  # Run them.
+    except BaseException:  # Including Ctrl+C.
+        connection.execute("ROLLBACK")  # Undo.
+        raise  # Pass it on.
+    connection.execute("COMMIT")  # Save.
+
+
+def open_database() -> sqlite3.Connection:  # Open and lock the single database.
+    logger.debug("Opening database %s", DATABASE_PATH)  # Report.
+    connection = sqlite3.connect(
+        DATABASE_PATH, isolation_level=None, timeout=5
+    )  # Explicit transactions.
+    try:  # Several things can be wrong with the file.
+        connection.row_factory = sqlite3.Row  # Columns by name.
+        connection.set_trace_callback(
+            lambda statement: logger.debug("SQL: %s", statement)
+        )  # Log statements.
+        for pragma in (
+            "locking_mode = EXCLUSIVE",
+            "journal_mode = DELETE",
+            "synchronous = FULL",
+            "foreign_keys = ON",
+        ):  # Settings.
+            connection.execute(f"PRAGMA {pragma}")  # Apply.
+        with transaction(connection):  # Takes the lock, so a second copy cannot run.
+            for statement in TABLE_STATEMENTS:  # Layout.
+                connection.execute(statement)  # Create what is missing.
+        columns = [
+            column["name"]
+            for column in connection.execute("PRAGMA table_info(documents)")
+        ]  # Check layout.
+        if "created_at" in columns:  # Layout from a much earlier script.
+            raise StopScraping(
+                f"Delete the old database {DATABASE_PATH.name} and run again"
+            )  # Clear instruction.
+    except sqlite3.Error as error:  # Locked or damaged.
+        connection.close()  # Release it.
+        raise StopScraping(
+            f"Cannot use {DATABASE_PATH.name}: {error}. Is another copy running?"
+        ) from error  # Explain.
+    return connection  # Ready.
+
+
+def compact_url(full_url: str | None) -> str | None:  # Shorter stored form.
     return (
         full_url.removeprefix(STORED_URL_PREFIX) if full_url else None
-    )  # Remove the common prefix; empty values stay empty.
+    )  # Drop common prefix.
 
 
-def refresh_cutoff() -> (
-    int
-):  # Returns the oldest timestamp that still counts as recent.
+def expand_url(stored_url: str) -> str:  # Full address again.
     return (
-        int(time.time()) - REFRESH_AFTER_DAYS * 24 * 60 * 60
-    )  # Now, minus the refresh period in seconds.
+        STORED_URL_PREFIX + stored_url if stored_url.startswith("/") else stored_url
+    )  # Restore prefix.
 
 
-def save_combination(
-    connection, root_family_id, doc_category_id, status, total_links_found=0
-) -> None:  # Records the progress of one search.
-    connection.execute(  # Run one statement, which SQLite saves immediately.
-        "INSERT INTO combination_runs VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET status = excluded.status, "  # Add the row, or update it if the pair already exists.
-        "total_links_found = excluded.total_links_found, last_updated_at = excluded.last_updated_at",  # Update the link count and time too.
-        (root_family_id, doc_category_id, status, total_links_found, int(time.time())),
-    )  # Values for the placeholders; placeholders prevent SQL injection.
+def is_older_than(timestamp: int, days: int) -> bool:  # Age test.
+    return timestamp <= time.time() - days * 86_400  # 86,400 seconds per day.
+
+
+def find_document(connection, column_name: str, value):  # One row or None.
+    return connection.execute(
+        f"SELECT * FROM documents WHERE {column_name} = ?", (value,)
+    ).fetchone()  # Column names are fixed.
 
 
 def save_document(
@@ -347,830 +484,839 @@ def save_document(
     document_url,
     status,
     resolved_pdf_url=None,
-    normalized_filename=None,  # Adds or updates one document record.
+    normalized_filename=None,  # Insert or update.
     content_type=None,
     file_size_bytes=None,
     sha256_checksum=None,
     error_message=None,
-) -> None:  # Details that are not given are stored as empty.
-    connection.execute(  # Run one statement.
-        "INSERT INTO documents VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(extracted_url) DO UPDATE SET "  # Add a row, or update the row with the same address.
-        "resolved_pdf_url = excluded.resolved_pdf_url, normalized_filename = excluded.normalized_filename, "  # Update where the file is.
-        "content_type = excluded.content_type, file_size_bytes = excluded.file_size_bytes, "  # Update what the file is.
-        "sha256_checksum = excluded.sha256_checksum, download_status = excluded.download_status, "  # Update its checksum and state.
-        "error_message = excluded.error_message, updated_at = excluded.updated_at",  # Update the error and the time.
+) -> None:  # Details.
+    connection.execute(  # One statement.
+        "INSERT INTO documents VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(extracted_url) DO UPDATE SET "  # Upsert.
+        "resolved_pdf_url = excluded.resolved_pdf_url, normalized_filename = excluded.normalized_filename, "  # Location.
+        "content_type = excluded.content_type, file_size_bytes = excluded.file_size_bytes, "  # File facts.
+        "sha256_checksum = excluded.sha256_checksum, download_status = excluded.download_status, "  # State.
+        "error_message = excluded.error_message, updated_at = excluded.updated_at",  # History.
         (
             compact_url(document_url),
             compact_url(resolved_pdf_url),
             normalized_filename,
-            content_type,  # Addresses are shortened here.
+            content_type,  # Values.
             file_size_bytes,
             sha256_checksum,
             status,
-            (error_message or "")[:MAXIMUM_ERROR_LENGTH]
-            or None,  # The error message is cut to the length limit.
+            (error_message or "")[:MAXIMUM_ERROR_LENGTH] or None,
             int(time.time()),
         ),
-    )  # Record the current time.
-    logger.debug(
-        "SQLite saved %s as %s", document_url, status.name
-    )  # Note what was saved.
+    )  # More.
+    logger.debug("Saved %s as %s", document_url, status.name)  # Report.
 
 
-def find_document(
-    connection, column_name: str, value
-):  # Fetches one document record by a given column.
-    return connection.execute(
-        f"SELECT * FROM documents WHERE {column_name} = ?", (value,)
-    ).fetchone()  # Column names come only from this script; the value uses a placeholder.
+def save_combination(
+    connection, root_family_id, doc_category_id, status, total_links_found, searched_at
+) -> None:  # Progress.
+    connection.execute(
+        "INSERT INTO combination_runs VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET "  # Upsert.
+        "status = excluded.status, total_links_found = excluded.total_links_found, "  # State.
+        "last_updated_at = excluded.last_updated_at",  # Search time.
+        (root_family_id, doc_category_id, status, total_links_found, searched_at),
+    )  # Values.
 
 
-def is_valid_pdf_file(path: Path) -> bool:  # Checks that a path holds a PDF.
-    if not path.is_file():  # The file does not exist.
-        return False  # So it cannot be used.
-    with path.open("rb") as pdf_file:  # Open it for reading bytes.
-        return (
-            pdf_file.read(5) == b"%PDF-"
-        )  # Every PDF starts with these five characters.
+# ----------------------------------------------------------------------------
+# Files
+# ----------------------------------------------------------------------------
+def is_valid_pdf_file(path: Path) -> bool:  # Reject missing, wrong or cut-off files.
+    if not path.is_file():  # Missing.
+        return False  # Not usable.
+    with path.open("rb") as pdf_file:  # Read bytes.
+        if pdf_file.read(5) != b"%PDF-":  # PDF signature.
+            return False  # Not a PDF.
+        pdf_file.seek(max(0, path.stat().st_size - 65_536))  # Jump near the end.
+        return b"%%EOF" in pdf_file.read()  # A complete PDF ends with this marker.
 
 
-def saved_file_matches(
-    row,
-) -> bool:  # Checks that the file on disk still matches its record.
-    if (
-        row is None or not row["normalized_filename"]
-    ):  # Is there no record or no filename?
-        return False  # Then there is nothing to match.
-    path = DOWNLOAD_DIRECTORY / row["normalized_filename"]  # Where the file should be.
-    logger.debug("Checking saved file %s", path)  # Record the disk check.
-    return is_valid_pdf_file(path) and row["file_size_bytes"] in (
+def saved_file_matches(row) -> bool:  # Does the recorded file still exist intact?
+    if row is None or not row["normalized_filename"]:  # No file recorded.
+        return False  # No.
+    path = DOWNLOAD_DIRECTORY / row["normalized_filename"]  # Location.
+    result = is_valid_pdf_file(path) and row["file_size_bytes"] in (
         None,
         path.stat().st_size,
-    )  # It must be a PDF with the recorded size.
+    )  # Intact and same size.
+    logger.debug(
+        "Local file check %s: %s",
+        path.name,
+        "present" if result else "missing or damaged",
+    )  # Report.
+    return result  # Answer.
 
 
-def build_normalized_filename(
-    resolved_pdf_url: str,
-) -> str:  # Builds a safe filename from the final address.
+def calculate_sha256(path: Path) -> bytes:  # Checksum.
+    with path.open("rb") as pdf_file:  # Read bytes.
+        return hashlib.file_digest(pdf_file, "sha256").digest()  # In chunks.
+
+
+def build_normalized_filename(resolved_pdf_url: str) -> str:  # Safe filename.
     original_name = unquote(
         urlsplit(resolved_pdf_url).path.rstrip("/").split("/")[-1]
-    ).lower()  # Take the last part of the path, decoded and in lowercase.
+    ).lower()  # Last part.
     filename_stem = re.sub(
         r"[^a-z0-9]+", "_", original_name.removesuffix(".pdf")
     ).strip(
         "_"
-    )  # Turn each run of other characters into one underscore and trim the ends.
-    logger.debug(
-        "Normalizing filename from %s", original_name
-    )  # Show the starting name.
-    return f"{filename_stem[:150].rstrip('_') or 'document'}.pdf"  # Limit the length and fall back to "document" if nothing is left.
+    )  # Clean.
+    filename = f"{filename_stem[:150].rstrip('_') or 'document'}.pdf"  # Limit length.
+    logger.debug("Filename %s -> %s", original_name, filename)  # Report.
+    return filename  # Result.
 
 
 def choose_filename(
     connection, document_url: str, resolved_pdf_url: str
-) -> str:  # Finds a name that no different file is using.
-    base_filename = build_normalized_filename(resolved_pdf_url)  # The preferred name.
-    candidate_filename, suffix_number = (
-        base_filename,
-        0,
-    )  # Start with that name and no number.
-    while True:  # Keep trying until a name works.
+) -> str:  # Avoid collisions.
+    base_filename = build_normalized_filename(resolved_pdf_url)  # Preferred.
+    candidate_filename, suffix_number = base_filename, 0  # Start.
+    while True:  # Until free.
         owner = find_document(
             connection, "normalized_filename", candidate_filename
-        )  # Find the record using this name, if any.
+        )  # Current user of the name.
         if (
             owner is None
-            or owner["extracted_url"]
-            == compact_url(
-                document_url
-            )  # Use it if it is free or already belongs to this link...
+            or owner["extracted_url"] == compact_url(document_url)  # Free or ours.
             or owner["resolved_pdf_url"] == compact_url(resolved_pdf_url)
-        ):  # ...or belongs to a link that leads to the same file.
-            logger.debug(
-                "Chosen filename: %s", candidate_filename
-            )  # Record the result.
-            return candidate_filename  # This name is safe.
-        logger.debug(
-            "Filename already used: %s", candidate_filename
-        )  # Record the collision.
-        suffix_number += 1  # Otherwise try the next number.
-        candidate_filename = f"{base_filename.removesuffix('.pdf')}_{suffix_number}.pdf"  # Add the number before ".pdf".
+        ):  # Or the same file.
+            return candidate_filename  # Use it.
+        suffix_number += 1  # Next number.
+        candidate_filename = (
+            f"{base_filename.removesuffix('.pdf')}_{suffix_number}.pdf"  # New name.
+        )
 
 
-def calculate_sha256(path: Path) -> bytes:  # Calculates a file's checksum.
-    with path.open("rb") as pdf_file:  # Open it for reading bytes.
-        logger.debug("Calculating checksum of %s", path)  # Record the work.
-        return hashlib.file_digest(
-            pdf_file, "sha256"
-        ).digest()  # Read it in pieces and return the 32-byte result.
-
-
-def wait_for_page_to_settle(page: Page) -> None:  # Waits for a page to finish loading.
-    logger.debug("Waiting for page to load: %s", page.url)  # Record the wait.
-    page.wait_for_load_state("load")  # Wait for the page's load event.
-    try:  # Some pages never stop making requests.
-        page.wait_for_load_state(
-            "networkidle", timeout=10_000
-        )  # Give the network up to ten seconds to go quiet.
-    except PlaywrightTimeoutError:  # It stayed busy.
-        logger.debug("Network still busy; continuing")  # Continue anyway.
-
-
-def select_dropdown_value(
-    page: Page, selector: str, value: str
-) -> None:  # Chooses a dropdown value the way a user would.
-    logger.debug("Waiting for option %s in %s", value, selector)  # Record the wait.
-    page.wait_for_function(  # Wait until the browser reports that the option can be chosen.
-        """([selector, value]) => {  // This JavaScript receives the selector and value.
-            const dropdown = document.querySelector(selector);  // Find the dropdown.
-            return dropdown && !dropdown.disabled  // It must exist and be enabled.
-                && [...dropdown.options].some(option => option.value === value && !option.disabled);  // It must also offer the wanted option.
-        }  // End of the JavaScript check.
-        """,  # End of the embedded text.
-        arg=[selector, value],
-        timeout=20_000,
-    )  # Values passed to the check, and a time limit.
-    dropdown = page.locator(selector)  # A handle to the dropdown.
-    logger.info("Selecting %s in %s", value, selector)  # Record the choice.
-    if dropdown.is_visible():  # Is the normal dropdown visible?
-        dropdown.select_option(
-            value=value
-        )  # Yes: select the option, which triggers the page's update.
-    else:  # No: the site has covered it with its own control.
-        dropdown.evaluate(  # Change it with JavaScript instead.
-            """(element, value) => {  // This JavaScript receives the dropdown and value.
-                element.value = value;  // Set the value.
-                element.dispatchEvent(new Event('change', { bubbles: true }));  // Announce the change so the page reacts.
-            }  // End of the JavaScript.
-        """,  # End of the embedded text.
-            value,
-        )  # The value to set.
-    wait_for_page_to_settle(page)  # Wait for the page's updates to finish.
-
-
-def read_options(
-    page: Page, selector: str
-) -> list[tuple[str, str]]:  # Reads the choices offered by a dropdown.
-    page.wait_for_function(  # Wait until real choices have loaded.
-        "selector => { const dropdown = document.querySelector(selector); "  # JavaScript that finds the dropdown.
-        "return dropdown && !dropdown.disabled && dropdown.options.length > 1; }",  # True once it is enabled and holds more than the placeholder.
-        arg=selector,
-    )  # The selector passed to the JavaScript.
-    options = page.locator(
-        f"{selector} option"
-    ).evaluate_all(  # Read all of its options.
-        "items => items.filter(item => !item.disabled).map(item => [item.value, item.textContent.trim()])"
-    )  # Keep enabled ones as number and name pairs.
-    logger.debug("Options in %s: %s", selector, options)  # Show every choice found.
-    return [
-        (value, name) for value, name in options if value.isdigit()
-    ]  # The placeholder has no positive number, so it is dropped.
-
-
-def collect_links(
-    session: BrowserSession, root_family_id: str, doc_category_id: str
-) -> list[str]:  # Runs one search and returns every literature link.
-    page = session.new_page()  # Open a fresh tab.
-    navigation_statuses = []  # Collects the status code of each page load.
-    page.on(
-        "response",
-        lambda response: (
-            navigation_statuses.append(
-                response.status
-            )  # Listen for server responses and record the status...
-            if response.request.is_navigation_request()
-            and response.frame == page.main_frame
-            else None
-        ),
-    )  # ...only for loads of the main page.
-    try:  # The tab is closed whatever happens.
-        try:  # First try using the page as a person would.
-            page.goto(
-                START_PAGE_URL, wait_until="domcontentloaded"
-            )  # Open the search form.
-            wait_for_page_to_settle(page)  # Wait for it to load.
-            select_dropdown_value(
-                page, "#productsList", root_family_id
-            )  # Choose the product group.
-            select_dropdown_value(
-                page, "#docCategoryIdList", doc_category_id
-            )  # Choose the document type.
-            search_form = page.locator("form").filter(
-                has=page.locator("#productsList")
-            )  # Find the form that holds these dropdowns, not the site header search.
-            logger.debug("Clicking the Search button")  # Record the click.
-            search_form.locator(
-                'input[type="submit"], input[value="Search"], button:has-text("Search"), '  # Look for the Search button in its possible forms...
-                'a:has-text("Search")'
-            ).first.click(
-                timeout=15_000
-            )  # ...and click the first match.
-            page.wait_for_url("**/techdoc/results**")  # Wait for the results address.
-            wait_for_page_to_settle(page)  # Let the results load.
-            view_all_link = page.locator(
-                'a[href*="viewAllResults"]'
-            ).first  # The link that expands the list.
-            view_all_link.wait_for(
-                state="attached", timeout=10_000
-            )  # It can appear late, so wait for it.
-            logger.debug("Clicking View All Results")  # Record the click.
-            view_all_link.click()  # Click it.
-            page.wait_for_url(
-                re.compile("litCount=all")
-            )  # The address changes once all results are requested.
-        except (
-            PlaywrightError
-        ) as error:  # A button or link was missing, or something timed out.
-            logger.info(
-                "Opening the full results address directly (%s)",
-                str(error).splitlines()[0],
-            )  # Say that the direct address is being used.
-            page.goto(
-                RESULTS_URL_TEMPLATE.format(
-                    root_family_id, doc_category_id
-                ),  # Load the complete list directly, so a partial list is never accepted.
-                wait_until="domcontentloaded",
-            )  # Wait for the document to arrive.
-        wait_for_page_to_settle(page)  # Let it finish loading.
+def find_unrecorded_file(
+    connection, document_url: str
+) -> Path | None:  # Match a local file before using the network.
+    address_path = urlsplit(document_url).path  # Path of the link.
+    link_name = address_path.rstrip("/").split("/")[-1].lower()  # Last part.
+    if address_path.lower().endswith(".pdf"):  # The link names the file itself.
+        candidates = [
+            DOWNLOAD_DIRECTORY / build_normalized_filename(document_url)
+        ]  # Exact name.
+    elif address_path.startswith("/lit/pdf/") and re.fullmatch(
+        r"[a-z]{3,4}[a-z0-9]*\d", link_name
+    ):  # Literature number.
+        revision_name = re.compile(
+            re.escape(link_name) + r"[a-z]?\.pdf"
+        )  # Number plus optional revision letter.
+        candidates = sorted(
+            (
+                path
+                for path in DOWNLOAD_DIRECTORY.glob(
+                    f"{link_name}*.pdf"
+                )  # Local files...
+                if revision_name.fullmatch(path.name)
+            ),
+            key=lambda path: (len(path.name), path.name),
+            reverse=True,
+        )  # ...newest first.
+    else:  # The name cannot be predicted.
+        return None  # Must ask the website.
+    for path in candidates:  # Best match first.
         if (
-            navigation_statuses and navigation_statuses[-1] >= 400
-        ):  # Did the server return an error?
-            raise PlaywrightError(
-                f"Results page returned HTTP {navigation_statuses[-1]}"
-            )  # Fail, so this is not mistaken for an empty result.
-        if (
-            "/results" not in page.url or "access denied" in page.title().lower()
-        ):  # Were we redirected or blocked?
-            raise PlaywrightError(
-                f"Unexpected results page: {page.url}"
-            )  # Fail for the same reason.
-        links = page.locator(DOCUMENT_LINK_SELECTOR)  # All matching links.
-        try:  # There may be none.
-            links.first.wait_for(
-                state="attached", timeout=FIRST_RESULT_TIMEOUT_MILLISECONDS
-            )  # Wait for the first one.
-        except PlaywrightTimeoutError:  # None appeared.
-            logger.debug(
-                "No document links on %s", page.url
-            )  # Explain the empty result.
-            return []  # Report an empty result.
-        deadline = (
-            time.monotonic() + RESULTS_TIMEOUT_SECONDS
-        )  # Latest time to keep waiting.
-        previous_count, unchanged_checks = (
-            -1,
-            0,
-        )  # No previous count, and no unchanged checks yet.
-        while unchanged_checks < 3:  # Stop once the count has held steady three times.
-            if time.monotonic() > deadline:  # Has it taken too long?
-                raise PlaywrightError(
-                    "Results list never stopped changing"
-                )  # Fail rather than save a partial list.
-            logger.debug(
-                "Waiting for the result list to stop growing"
-            )  # Record the wait.
-            current_count = links.count()  # Count the links now.
-            unchanged_checks = (
-                unchanged_checks + 1 if current_count == previous_count else 0
-            )  # Count another steady check, or start over.
-            previous_count = current_count  # Remember the count for next time.
-            page.wait_for_timeout(1_500)  # Pause before checking again.
-        link_targets = links.evaluate_all(
-            "items => items.map(item => item.getAttribute('href'))"
-        )  # Read the raw address of every link.
-        document_urls = {}  # A dictionary removes repeats and keeps page order.
-        for link_target in link_targets:  # Examine each address.
-            address_parts = urlsplit(
-                urljoin(page.url, link_target.strip())
-            )  # Turn it into a full address and split it into parts.
-            host_name = address_parts.hostname or ""  # The website name.
-            is_allowed_host = host_name == ALLOWED_DOMAIN or host_name.endswith(
-                "." + ALLOWED_DOMAIN
-            )  # Is it ti.com or one of its subdomains?
-            if is_allowed_host and address_parts.path.startswith(
-                "/lit/"
-            ):  # Keep only TI literature links.
-                document_url = urlunsplit(
-                    (
-                        DOCUMENT_URL_SCHEME,
-                        address_parts.netloc,
-                        address_parts.path,  # Rebuild the address using HTTPS...
-                        address_parts.query,
-                        "",
-                    )
-                )  # ...keeping the query and dropping the page anchor.
-                document_urls[document_url] = None  # Remember it once.
-                logger.debug("Extracted URL: %s", document_url)  # Record it.
-        logger.debug(
-            "Collected %d unique links", len(document_urls)
-        )  # Report the total.
-        return list(document_urls)  # Return the addresses.
-    finally:  # Runs after success or failure.
-        close_page(page)  # Close the tab.
+            is_valid_pdf_file(path)
+            and find_document(connection, "normalized_filename", path.name) is None
+        ):  # Intact and unclaimed.
+            return path  # Use it.
+    return None  # No match.
 
 
-def close_page(page: Page) -> None:  # Closes a tab without raising errors.
-    try:  # The browser may already be gone.
-        page.close()  # Close it.
-    except PlaywrightError:  # It could not be closed.
-        logger.debug("Tab was already closed")  # That is harmless.
-
-
+# ----------------------------------------------------------------------------
+# Documents
+# ----------------------------------------------------------------------------
 def start_pdf_download(
     page: Page, document_url: str
-) -> Download:  # Opens a link and waits for the PDF download to start.
-    with page.expect_download(
-        timeout=DOWNLOAD_TIMEOUT_MILLISECONDS
-    ) as pending_download:  # Start listening before navigating, so the download is not missed.
-        logger.info("Navigating to %s", document_url)  # Record the visit.
-        try:  # Navigation raises an error when it turns into a download.
-            response = page.goto(
-                document_url, wait_until="commit"
-            )  # Open the link, following redirects.
-            if response is not None and response.status in (
-                404,
-                410,
-            ):  # Has the document been removed?
-                raise PermanentDocumentError(
-                    f"HTTP {response.status}"
-                )  # Report it as permanent.
+) -> Download:  # Follow a link until a file or a login page.
+    downloads, login_requests = [], []  # Filled by the listeners.
+
+    def watch_download(download) -> None:  # Catches the file.
+        downloads.append(download)  # Remember it.
+
+    def watch_request(request) -> None:  # Sees every redirect step.
+        if (
+            request.is_navigation_request() and request.frame.parent_frame is None
+        ):  # Main page only.
+            if urlsplit(request.url).hostname == LOGIN_HOST:  # Login portal.
+                login_requests.append(request.url)  # Remember.
+
+    page.on("download", watch_download)  # Catch the file.
+    page.on("request", watch_request)  # Catch login redirects.
+    try:  # Listeners are removed afterwards.
+        logger.info("Navigating to %s", document_url)  # Report.
+        try:  # A download makes goto raise.
+            response = page.goto(document_url, wait_until="commit")  # Open the link.
+            status = response.status if response else 200  # Reply code.
+            if status in (401, 404, 410) and not login_requests:  # Permanent answers.
+                raise SkipDocument(
+                    "authentication required"
+                    if status == 401
+                    else f"removed (HTTP {status})"
+                )  # Skip.
             if (
-                response is not None and response.status >= 400
-            ):  # Any other server error?
-                raise PlaywrightError(
-                    f"HTTP {response.status} for {document_url}"
-                )  # Report it as temporary.
-        except PlaywrightError as error:  # Look at the navigation error.
-            if "Download is starting" not in str(
-                error
-            ) and "interrupted by another" not in str(
-                error
-            ):  # Is it something other than "a download began"?
-                raise  # Then it is a real error.
-    return pending_download.value  # Return the download that started.
+                status >= 400 and not login_requests
+            ):  # Other errors, including 403 and 429.
+                raise PlaywrightError(f"HTTP {status} for {document_url}")  # Retry.
+        except PlaywrightError as error:  # Navigation error.
+            if not login_requests and not re.search(
+                "Download is starting|interrupted by another", str(error)
+            ):  # Real.
+                raise  # Pass it on.
+        deadline = time.monotonic() + DOWNLOAD_START_TIMEOUT_SECONDS  # Wait limit.
+        while (
+            not downloads and not login_requests
+        ):  # JavaScript redirects take a moment.
+            if time.monotonic() > deadline:  # Nothing arrived.
+                raise PlaywrightTimeoutError(
+                    f"No download from {document_url}"
+                )  # Retry.
+            page.wait_for_timeout(200)  # Let events arrive.
+        if login_requests:  # Restricted document.
+            raise SkipDocument(
+                "authentication required (redirected to login.ti.com)"
+            )  # Never log in.
+        return downloads[0]  # The file.
+    finally:  # Always.
+        page.remove_listener("download", watch_download)  # Detach.
+        page.remove_listener("request", watch_request)  # Detach.
 
 
-def discard_download(
-    download: Download,
-) -> None:  # Deletes Playwright's temporary copy of a download.
-    try:  # Cleanup must never fail a document.
-        download.cancel()  # Stop it if it is still transferring.
-        logger.debug(
-            "Removing temporary download %s", download.url
-        )  # Record the cleanup.
-        download.delete()  # Delete the temporary file so they do not pile up.
-    except PlaywrightError:  # There was nothing to remove.
-        logger.debug("Temporary download already removed")  # That is harmless.
+def discard_download(download: Download) -> None:  # Free temporary disk space.
+    try:  # Cleanup must not fail the document.
+        run_with_time_limit(download, download._impl_obj.cancel())  # Stop it.
+        run_with_time_limit(
+            download, download._impl_obj.delete()
+        )  # Delete the temporary copy.
+    except Exception:  # Nothing to delete.
+        logger.debug("Temporary download not removed", exc_info=True)  # Record.
 
 
 def fetch_document(
     connection, page: Page, document_url: str
-) -> DownloadStatus:  # Follows one link and saves its PDF.
-    download = start_pdf_download(page, document_url)  # Follow the redirects.
-    try:  # The temporary file is removed however this ends.
-        address_parts = urlsplit(download.url)  # Split the final address.
+) -> DownloadStatus:  # One attempt.
+    download = start_pdf_download(page, document_url)  # Follow redirects.
+    try:  # The temporary copy is always removed.
+        address = urlsplit(download.url)  # Final address.
         resolved_pdf_url = urlunsplit(
-            (address_parts.scheme, address_parts.netloc, address_parts.path, "", "")
-        )  # Drop the query, such as the "?ts=" timestamp.
-        logger.info(
-            "Resolved PDF URL: %s", resolved_pdf_url
-        )  # Record the final address.
-        aliases = connection.execute(  # Look for other links that already saved this file.
-            "SELECT * FROM documents WHERE resolved_pdf_url = ? AND extracted_url != ? AND download_status = ?",  # Match the same final address, a different link and a saved status.
+            (address.scheme, address.netloc, address.path, "", "")
+        )  # No query.
+        logger.info("Resolved PDF URL: %s", resolved_pdf_url)  # Report.
+        for alias in connection.execute(
+            "SELECT * FROM documents WHERE resolved_pdf_url = ? AND extracted_url != ? "  # Same file...
+            "AND download_status = ?",
             (
-                compact_url(resolved_pdf_url),
+                compact_url(resolved_pdf_url),  # ...already...
                 compact_url(document_url),
                 DownloadStatus.DOWNLOADED,
             ),
-        ).fetchall()  # Values for the placeholders.
-        if any(
-            saved_file_matches(alias) for alias in aliases
-        ):  # Is one of those files still intact?
-            logger.debug(
-                "Duplicate of a saved file: %s", document_url
-            )  # Record the skip.
-            save_document(
-                connection,
-                document_url,
-                DownloadStatus.SKIPPED_DUPLICATE,
-                resolved_pdf_url,
-            )  # Record this link as a duplicate.
-            return DownloadStatus.SKIPPED_DUPLICATE  # No second copy is needed.
-
+        ).fetchall():  # ...saved.
+            if saved_file_matches(alias):  # Present.
+                save_document(
+                    connection,
+                    document_url,
+                    DownloadStatus.SKIPPED_DUPLICATE,
+                    resolved_pdf_url,
+                )  # Link them.
+                return DownloadStatus.SKIPPED_DUPLICATE  # No second copy.
         normalized_filename = choose_filename(
             connection, document_url, resolved_pdf_url
-        )  # Choose a local filename.
-        destination = DOWNLOAD_DIRECTORY / normalized_filename  # The full path for it.
-        if is_valid_pdf_file(destination):  # Is a valid copy already there?
-            logger.debug("Already on disk: %s", destination)  # Then reuse it.
-        else:  # Otherwise save it.
-            partial_path = destination.with_suffix(
-                ".part"
-            )  # Write to a temporary name so a partial file is never mistaken as complete.
-            try:  # Remove the temporary file on any failure.
-                download.save_as(partial_path)  # Save the download.
-                with partial_path.open("rb") as partial_file:  # Open the saved file.
-                    header = partial_file.read(1024)  # Read its first bytes.
-                if not header.startswith(b"%PDF-"):  # Is it something other than a PDF?
-                    if header.lstrip().startswith(
+        )  # Name.
+        destination = DOWNLOAD_DIRECTORY / normalized_filename  # Path.
+        if not is_valid_pdf_file(destination):  # No intact local copy.
+            if (
+                shutil.disk_usage(DOWNLOAD_DIRECTORY).free < MINIMUM_FREE_BYTES
+            ):  # Disk nearly full.
+                raise StopScraping("Not enough free disk space")  # Stop safely.
+            partial_path = destination.with_suffix(".part")  # Temporary name.
+            try:  # Remove leftovers on failure.
+                logger.info("Downloading %s", destination.name)  # Report.
+                run_with_time_limit(
+                    download, download._impl_obj.save_as(partial_path)
+                )  # At most three minutes.
+                if not is_valid_pdf_file(partial_path):  # Wrong or incomplete.
+                    with partial_path.open("rb") as partial_file:  # Look at it.
+                        header = partial_file.read(1024)  # Start.
+                    if header.startswith(b"%PDF-") or header.lstrip().startswith(
                         b"<"
-                    ):  # Does it look like a web page?
+                    ):  # Cut-off PDF or web page.
                         raise PlaywrightError(
-                            "Received a web page instead of a PDF"
-                        )  # It is probably an error page, so try again later.
-                    content_type = mimetypes.guess_type(download.suggested_filename)[
-                        0
-                    ]  # Otherwise guess what kind of file it is.
+                            "Download is incomplete or is a web page"
+                        )  # Retry.
                     save_document(
                         connection,
                         document_url,
-                        DownloadStatus.SKIPPED_NON_PDF,  # Record it as not a PDF...
-                        resolved_pdf_url,
-                        content_type=content_type,
-                    )  # ...with its address and type.
-                    return (
-                        DownloadStatus.SKIPPED_NON_PDF
-                    )  # It will be skipped from now on.
+                        DownloadStatus.SKIPPED_NON_PDF,
+                        resolved_pdf_url,  # Another format.
+                        content_type=mimetypes.guess_type(download.suggested_filename)[
+                            0
+                        ],
+                    )  # Its type.
+                    return DownloadStatus.SKIPPED_NON_PDF  # Done.
                 partial_path.replace(
                     destination
-                )  # It is a good PDF, so give it its final name.
-                logger.info("Downloaded: %s", destination)  # Report the new file.
-            finally:  # Whether or not it worked.
-                partial_path.unlink(
-                    missing_ok=True
-                )  # Delete any leftover temporary file.
-
-        file_size_bytes, checksum = destination.stat().st_size, calculate_sha256(
-            destination
-        )  # Measure the file and calculate its checksum.
-        with transaction(connection):  # Make the next two changes together.
-            connection.execute(  # If an older record held this filename...
-                "UPDATE documents SET normalized_filename = NULL, download_status = ? "  # ...clear its name and mark it a duplicate...
-                "WHERE normalized_filename = ? AND extracted_url != ?",  # ...but leave this link's own record alone.
-                (
-                    DownloadStatus.SKIPPED_DUPLICATE,
-                    normalized_filename,
-                    compact_url(document_url),
-                ),
-            )  # Values for the placeholders.
-            save_document(
-                connection,
-                document_url,
-                DownloadStatus.DOWNLOADED,
-                resolved_pdf_url,  # Record the successful download.
-                normalized_filename,
-                file_size_bytes=file_size_bytes,
-                sha256_checksum=checksum,
-            )  # Include the file's details.
-        return DownloadStatus.DOWNLOADED  # Report success.
-    finally:  # Runs after success, skipping or an error.
-        discard_download(download)  # Free the temporary disk space.
+                )  # Atomic move; a good file is never half written.
+            finally:  # Always.
+                partial_path.unlink(missing_ok=True)  # Remove leftovers.
+        record_saved_file(
+            connection, document_url, destination, resolved_pdf_url
+        )  # Remember it.
+        return DownloadStatus.DOWNLOADED  # Success.
+    finally:  # Always.
+        discard_download(download)  # Remove the temporary copy.
 
 
-def is_already_handled(
-    connection, row
-) -> bool:  # Decides from the record and the disk whether work is needed.
-    if row is None:  # The link has never been seen.
-        return False  # It needs processing.
-    if row["download_status"] in (
-        DownloadStatus.SKIPPED_NON_PDF,
-        DownloadStatus.UNAVAILABLE,
-    ):  # Is it a known non-PDF or removed document?
-        return True  # Nothing to download.
-    if row["download_status"] == DownloadStatus.DOWNLOADED:  # Was it saved before?
-        return saved_file_matches(row)  # Skip only if the file is still intact.
+def record_saved_file(
+    connection, document_url: str, path: Path, resolved_pdf_url: str | None
+) -> None:  # Mark as downloaded.
+    with transaction(connection):  # Both writes together.
+        connection.execute(
+            "UPDATE documents SET normalized_filename = NULL, download_status = ? "  # An older alias...
+            "WHERE normalized_filename = ? AND extracted_url != ?",  # ...gives up the name.
+            (DownloadStatus.SKIPPED_DUPLICATE, path.name, compact_url(document_url)),
+        )  # Values.
+        save_document(
+            connection,
+            document_url,
+            DownloadStatus.DOWNLOADED,
+            resolved_pdf_url,
+            path.name,  # Record.
+            file_size_bytes=path.stat().st_size,
+            sha256_checksum=calculate_sha256(path),
+        )  # Integrity data.
+    logger.info("Saved and recorded: %s", path.name)  # Report.
+
+
+def is_already_handled(connection, row) -> bool:  # Decide from local data only.
+    if row is None:  # Unknown link.
+        return False  # Process it.
+    if row["download_status"] == DownloadStatus.SKIPPED_NON_PDF:  # Never a PDF.
+        return True  # Skip.
+    if (
+        row["download_status"] == DownloadStatus.SKIPPED_UNAVAILABLE
+    ):  # Restricted or removed.
+        return not is_older_than(
+            row["updated_at"], REFRESH_AFTER_DAYS
+        )  # Try again only monthly.
+    if row["download_status"] == DownloadStatus.DOWNLOADED:  # Saved before.
+        return saved_file_matches(row)  # The local file decides.
     if (
         row["download_status"] == DownloadStatus.SKIPPED_DUPLICATE
-    ):  # Is it a duplicate of another link?
-        owners = connection.execute(
-            "SELECT * FROM documents WHERE resolved_pdf_url = ? AND download_status = ?",  # Find the link that saved the file.
-            (row["resolved_pdf_url"], DownloadStatus.DOWNLOADED),
-        ).fetchall()  # Match on the final address and a saved status.
+    ):  # Same file as another link.
         return any(
-            saved_file_matches(owner) for owner in owners
-        )  # Skip only if that file is still intact.
-    return False  # New or failed links need work.
+            saved_file_matches(owner)
+            for owner in connection.execute(  # Is that file...
+                "SELECT * FROM documents WHERE resolved_pdf_url = ? AND download_status = ?",  # ...still...
+                (row["resolved_pdf_url"], DownloadStatus.DOWNLOADED),
+            ).fetchall()
+        )  # ...here?
+    return False  # Discovered or failed.
 
 
 def process_document(
     session, connection, document_url: str, run_state: dict
-) -> DownloadStatus:  # Handles one link, with retries, and returns the outcome.
+) -> DownloadStatus:  # One link with recovery.
     row = find_document(
         connection, "extracted_url", compact_url(document_url)
-    )  # Look up what is already known.
-    is_fresh = (
-        row is not None and row["updated_at"] > refresh_cutoff()
-    )  # Was the record updated within the refresh period?
-    if is_fresh and is_already_handled(
-        connection, row
-    ):  # A recent, complete record needs no network request.
-        logger.debug("SQLite hit, skipping: %s", document_url)  # Record the skip.
-        return DownloadStatus(row["download_status"])  # Return the saved status.
-    link_path = urlsplit(
-        document_url
-    ).path.lower()  # Look at the path part of the address.
+    )  # Cached record.
+    if is_already_handled(connection, row):  # No network needed.
+        logger.debug("Skipping, already handled: %s", document_url)  # Report.
+        return DownloadStatus(row["download_status"])  # Saved state.
+    link_path = urlsplit(document_url).path.lower()  # Path.
     if not (
         link_path.startswith(("/lit/pdf/", "/lit/gpn/")) or link_path.endswith(".pdf")
-    ):  # Is it clearly not a PDF link, such as a ZIP or web page?
+    ):  # Not a PDF link.
         save_document(
             connection,
             document_url,
-            DownloadStatus.SKIPPED_NON_PDF,  # Record that...
+            DownloadStatus.SKIPPED_NON_PDF,  # Record.
             content_type=mimetypes.guess_type(link_path)[0],
-        )  # ...with the likely file type.
-        return DownloadStatus.SKIPPED_NON_PDF  # Do not visit it.
-    status, error_message = (
-        DownloadStatus.FAILED,
-        "",
-    )  # Assume failure until an attempt succeeds.
-    for attempt_number in range(
-        1, MAXIMUM_ATTEMPTS + 1
-    ):  # Try a limited number of times.
-        page = None  # No tab yet.
-        try:  # Run one attempt.
-            page = session.new_page()  # Open a tab, restarting the browser if needed.
-            return fetch_document(
-                connection, page, document_url
-            )  # Download the document.
-        except PermanentDocumentError as error:  # It no longer exists.
-            status, error_message = DownloadStatus.UNAVAILABLE, str(
-                error
-            )  # Remember that, so it is not counted as a failure.
-            break  # Retrying would not help.
-        except (
-            PlaywrightError,
-            OSError,
-            sqlite3.Error,
-        ) as error:  # A browser, disk or database problem that may pass.
-            error_message = str(error)  # Keep the message.
-            logger.warning(
-                "Attempt %d/%d failed for %s: %s",
-                attempt_number,
-                MAXIMUM_ATTEMPTS,  # Report which attempt failed...
+        )  # Likely type.
+        return DownloadStatus.SKIPPED_NON_PDF  # Skip.
+    local_path = find_unrecorded_file(
+        connection, document_url
+    )  # File saved without a record?
+    if local_path is not None:  # Found one.
+        logger.info(
+            "Using existing local file %s for %s", local_path.name, document_url
+        )  # Report.
+        record_saved_file(
+            connection,
+            document_url,
+            local_path,
+            row["resolved_pdf_url"] if row else None,
+        )  # Record.
+        return DownloadStatus.DOWNLOADED  # No request made.
+    if document_url in run_state["failed_urls"]:  # Already failed during this run.
+        return DownloadStatus.FAILED  # Do not request it again.
+    error_message = ""  # Last error.
+    for attempt_number in range(1, MAXIMUM_ATTEMPTS + 1):  # Bounded retries.
+        try:  # One attempt.
+            time.sleep(PAUSE_BETWEEN_DOCUMENTS_SECONDS)  # Be polite.
+            page = session.get_page()  # Healthy tab.
+            page.goto("about:blank")  # Stop leftover scripts; no network.
+            status = fetch_document(connection, page, document_url)  # Work.
+            session.documents_fetched += 1  # Count for restarts.
+            run_state["consecutive_failures"] = 0  # The site works.
+            return status  # Done.
+        except SkipDocument as reason:  # Restricted or removed.
+            logger.info("Skipped %s: %s", document_url, reason)  # Report.
+            save_document(
+                connection,
                 document_url,
-                error_message,
-            )  # ...and why.
-            logger.debug("Traceback", exc_info=True)  # Full details for debugging.
-            if attempt_number < MAXIMUM_ATTEMPTS:  # Is another attempt left?
-                logger.debug(
-                    "Retrying in %d seconds", 5 * attempt_number
-                )  # Announce the pause.
-                time.sleep(5 * attempt_number)  # Wait a little longer each time.
-        finally:  # Runs after every attempt.
-            if page is not None:  # Was a tab opened?
-                close_page(page)  # Close it.
-    if row is not None and saved_file_matches(
-        row
-    ):  # If a good file already exists, a failed recheck must not erase it.
-        return DownloadStatus.DOWNLOADED  # Keep the existing record.
+                DownloadStatus.SKIPPED_UNAVAILABLE,
+                error_message=str(reason),
+            )  # Record.
+            run_state["consecutive_failures"] = 0  # Not a failure.
+            return DownloadStatus.SKIPPED_UNAVAILABLE  # Continue.
+        except StopScraping:  # Deliberate stop.
+            raise  # Do not retry.
+        except Exception as error:  # Anything, including a dead Playwright driver.
+            error_message = str(error)  # Keep it.
+            recover(session, attempt_number, error)  # Repair.
+    run_state["failed_urls"].add(document_url)  # Not again this run.
+    run_state["failures"] += 1  # Affects exit code.
+    run_state["consecutive_failures"] += 1  # Failure streak.
     save_document(
-        connection, document_url, status, error_message=error_message
-    )  # Save the failure.
-    logger.error("Giving up on %s: %s", document_url, error_message)  # Report it.
-    return status  # Return the outcome.
+        connection, document_url, DownloadStatus.FAILED, error_message=error_message
+    )  # Record.
+    logger.error("Giving up on %s: %s", document_url, error_message)  # Report.
+    if (
+        run_state["consecutive_failures"] >= MAXIMUM_CONSECUTIVE_FAILURES
+    ):  # Something systematic.
+        raise StopScraping(
+            f"{MAXIMUM_CONSECUTIVE_FAILURES} documents failed in a row"
+        )  # Stop.
+    return DownloadStatus.FAILED  # Continue.
+
+
+# ----------------------------------------------------------------------------
+# Catalog
+# ----------------------------------------------------------------------------
+def read_options(
+    page: Page, selector: str
+) -> list[tuple[str, str]]:  # Dropdown choices.
+    page.wait_for_function(
+        "selector => { const list = document.querySelector(selector); "  # Wait for...
+        "return list && !list.disabled && list.options.length > 1; }",
+        arg=selector,
+    )  # ...real choices.
+    locator = page.locator(f"{selector} option")  # All options.
+    options = run_with_time_limit(
+        locator,
+        locator._impl_obj.evaluate_all(  # Read with a limit.
+            "items => items.filter(item => !item.disabled).map(item => [item.value, item.textContent.trim()])"
+        ),
+    )  # Pairs.
+    return [
+        (value, name) for value, name in options if value.isdigit()
+    ]  # Drop the placeholder.
+
+
+def read_dropdown(
+    session, root_family_id: str | None, selector: str = "#docCategoryIdList"
+) -> list[tuple[str, str]]:  # Read from the website.
+    for attempt_number in range(1, MAXIMUM_ATTEMPTS + 1):  # Retries.
+        try:  # One attempt.
+            page = session.get_page()  # Tab.
+            page.goto(START_PAGE_URL, wait_until="domcontentloaded")  # Form.
+            if root_family_id is None:  # Group list.
+                return read_options(page, "#productsList")  # Read it.
+            read_options(page, "#productsList")  # Wait for the form.
+            dropdown = page.locator("#productsList")  # Group dropdown.
+            if dropdown.is_visible():  # Normal control.
+                dropdown.select_option(
+                    value=root_family_id
+                )  # Choose; runs the page's handler.
+            else:  # Hidden by a custom control.
+                dropdown.evaluate(
+                    "(list, value) => { list.value = value; "  # Set the value...
+                    "list.dispatchEvent(new Event('change', { bubbles: true })); }",
+                    root_family_id,
+                )  # ...and notify.
+            try:  # Types may reload in the background.
+                page.wait_for_load_state("networkidle", timeout=10_000)  # Brief wait.
+            except PlaywrightTimeoutError:  # Analytics never stop.
+                logger.debug("Network still busy; continuing")  # Continue.
+            if page.locator(selector).count() == 0:  # The page has no such dropdown.
+                logger.warning("Dropdown %s was not found", selector)  # Report.
+                return []  # Nothing to read.
+            return read_options(page, selector)  # Types or sub-families.
+        except Exception as error:  # Any failure.
+            recover(session, attempt_number, error)  # Repair.
+    return []  # Failed.
 
 
 def discover_options(
-    session, root_family_id: str | None
-) -> list[tuple[str, str]]:  # Reads product groups, or one group's document types.
-    for attempt_number in range(
-        1, MAXIMUM_ATTEMPTS + 1
-    ):  # Try a limited number of times.
-        page = None  # No tab yet.
-        try:  # Run one attempt.
-            page = session.new_page()  # Open a tab.
-            page.goto(
-                START_PAGE_URL, wait_until="domcontentloaded"
-            )  # Open the search form.
-            wait_for_page_to_settle(page)  # Wait for it.
-            if root_family_id is None:  # No group given means the groups are wanted.
-                return read_options(page, "#productsList")  # Return them.
-            select_dropdown_value(
-                page, "#productsList", root_family_id
-            )  # Otherwise choose the group first.
-            return read_options(
-                page, "#docCategoryIdList"
-            )  # Return the document types it offers.
-        except PlaywrightError:  # The page did not behave.
-            logger.warning(
-                "Discovery attempt %d failed", attempt_number, exc_info=True
-            )  # Report it.
-            time.sleep(5 * attempt_number)  # Pause before trying again.
-        finally:  # Runs after every attempt.
-            if page is not None:  # Was a tab opened?
-                close_page(page)  # Close it.
-    return []  # Every attempt failed.
+    session, connection, root_family_id: str | None
+) -> list[tuple[str, str]]:  # Cached dropdowns.
+    parent_id = int(root_family_id or 0)  # 0 means the group list.
+    cached = connection.execute(
+        "SELECT * FROM catalog_options WHERE parent_id = ? ORDER BY position",
+        (parent_id,),
+    ).fetchall()  # Stored list.
+    if cached and not is_older_than(
+        cached[0]["discovered_at"], REFRESH_AFTER_DAYS
+    ):  # Fresh enough.
+        logger.debug("Using cached options for %d", parent_id)  # Report.
+        return [
+            (str(row["option_id"]), row["option_name"]) for row in cached
+        ]  # No request.
+    options = read_dropdown(session, root_family_id)  # Ask the website.
+    if not options:  # Could not read.
+        return [
+            (str(row["option_id"]), row["option_name"]) for row in cached
+        ]  # Old list is better than none.
+    table_name = (
+        "product_groups" if root_family_id is None else "document_types"
+    )  # Name table.
+    with transaction(connection):  # Replace as one change.
+        connection.execute(
+            "DELETE FROM catalog_options WHERE parent_id = ?", (parent_id,)
+        )  # Old list.
+        for position, (value, name) in enumerate(options):  # Each choice.
+            connection.execute(
+                "INSERT INTO catalog_options VALUES (?, ?, ?, ?, ?)",  # Cache it.
+                (parent_id, value, name, position, int(time.time())),
+            )  # Values.
+            connection.execute(
+                f"INSERT INTO {table_name} VALUES (?, ?) ON CONFLICT DO UPDATE SET "  # Name...
+                f"{table_name[:-1]}_name = excluded.{table_name[:-1]}_name",
+                (value, name),
+            )  # ...record.
+    return options  # Fresh list.
+
+
+def load_results(
+    session, root_family_id: str, family_id: str, doc_category_id: str
+) -> tuple[list[str], int]:  # Links and TI's total.
+    page = session.get_page()  # Tab.
+    results_url = RESULTS_URL_TEMPLATE.format(
+        root_family_id, doc_category_id, family_id
+    )  # Complete list address.
+    logger.info("Loading results %s", results_url)  # Report.
+    response = page.goto(results_url, wait_until="domcontentloaded")  # Load once.
+    if response is not None and response.status >= 400:  # Error page.
+        raise PlaywrightError(
+            f"HTTP {response.status} for results page"
+        )  # Not an empty result.
+    page.wait_for_load_state("load")  # Finish loading.
+    title = run_with_time_limit(page, page._impl_obj.title())  # Page title.
+    if (
+        "/results" not in page.url or "access denied" in title.lower()
+    ):  # Redirected or blocked.
+        raise PlaywrightError(f"Unexpected results page: {page.url}")  # Retry.
+    links = page.locator(DOCUMENT_LINK_SELECTOR)  # Links.
+    try:  # May be none.
+        links.first.wait_for(
+            state="attached", timeout=FIRST_RESULT_TIMEOUT_MILLISECONDS
+        )  # First one.
+    except PlaywrightTimeoutError:  # None.
+        return [], 0  # Empty.
+    deadline = time.monotonic() + MAXIMUM_TIMEOUT_SECONDS  # Limit.
+    previous_count, unchanged_checks = -1, 0  # Stability.
+    while unchanged_checks < 3:  # Until stable.
+        if time.monotonic() > deadline:  # Too long.
+            raise PlaywrightTimeoutError(
+                "Results list never stopped changing"
+            )  # Never accept a partial list.
+        current_count = links.count()  # Now.
+        unchanged_checks = (
+            unchanged_checks + 1 if current_count == previous_count else 0
+        )  # Streak.
+        previous_count = current_count  # Remember.
+        page.wait_for_timeout(1_500)  # Poll.
+    link_targets = run_with_time_limit(
+        links,
+        links._impl_obj.evaluate_all(  # All addresses...
+            "items => items.map(item => item.getAttribute('href'))"
+        ),
+    )  # ...at once.
+    body_text = page.locator("body").inner_text()  # Visible text.
+    counts = re.search(
+        r"Showing\s+([\d,]+)\s+of\s+([\d,]+)\s+results", body_text
+    )  # TI states when it cuts the list.
+    shown_count, total_count = (
+        (int(number.replace(",", "")) for number in counts.groups())
+        if counts
+        else (0, 0)
+    )  # Numbers.
+    document_urls = {}  # Ordered and unique.
+    for link_target in link_targets:  # Each.
+        try:  # One malformed link must not lose the page.
+            address = urlsplit(urljoin(page.url, link_target.strip()))  # Absolute.
+            host_name = address.hostname or ""  # Host.
+        except ValueError:  # Malformed.
+            logger.warning("Ignoring malformed link: %r", link_target)  # Report.
+            continue  # Next.
+        if (
+            host_name == ALLOWED_DOMAIN or host_name.endswith("." + ALLOWED_DOMAIN)
+        ) and address.path.startswith(
+            "/lit/"
+        ):  # TI literature.
+            is_pdf_path = address.path.startswith(
+                "/lit/pdf/"
+            ) or address.path.lower().endswith(
+                ".pdf"
+            )  # PDF address.
+            query = (
+                "" if is_pdf_path else address.query
+            )  # Tracking queries cause duplicates.
+            document_url = urlunsplit(
+                (DOCUMENT_URL_SCHEME, address.netloc, address.path, query, "")
+            )  # Normal form.
+            document_urls[document_url] = None  # Once.
+            logger.debug("Discovered: %s", document_url)  # Report.
+    missing_count = max(0, total_count - shown_count)  # Documents the page left out.
+    return (
+        list(document_urls),
+        len(document_urls) + missing_count,
+    )  # Links and the full total.
+
+
+def collect_links(
+    session, root_family_id: str, doc_category_id: str, run_state: dict
+) -> list[str]:  # Whole search.
+    document_urls, total_count = load_results(
+        session, root_family_id, root_family_id, doc_category_id
+    )  # Whole group.
+    if total_count <= len(document_urls):  # Nothing was cut off.
+        return document_urls  # Done.
+    logger.warning(
+        "TI shows only %d of %d results; searching each sub-family",
+        len(document_urls),
+        total_count,
+    )  # Report.
+    found = dict.fromkeys(document_urls)  # Ordered and unique.
+    for family_id, family_name in read_dropdown(
+        session, root_family_id, 'select[name="familyId"]'
+    ):  # Narrower searches.
+        if family_id != root_family_id:  # The whole group is already read.
+            logger.info("Searching sub-family %s", family_name)  # Progress.
+            found.update(
+                dict.fromkeys(
+                    load_results(session, root_family_id, family_id, doc_category_id)[0]
+                )
+            )  # Merge.
+    if len(found) < total_count:  # Some are still out of reach.
+        message = f"group {root_family_id}, type {doc_category_id}: found {len(found)} of {total_count}"  # Describe.
+        logger.warning("Incomplete results for %s", message)  # Report now.
+        run_state["incomplete"].append(message)  # And again at the end.
+    return list(found)  # Everything reachable.
 
 
 def process_combination(
     session, connection, root_family_id, doc_category_id, run_state: dict
-) -> None:  # Searches one group and type, then handles its documents.
-    save_combination(
-        connection, root_family_id, doc_category_id, CombinationStatus.IN_PROGRESS
-    )  # Mark it as started, so an interruption is noticed.
-    document_urls = None  # No links yet.
-    for attempt_number in range(
-        1, MAXIMUM_ATTEMPTS + 1
-    ):  # Try the search a limited number of times.
-        try:  # Run one search.
-            document_urls = collect_links(
-                session, root_family_id, doc_category_id
-            )  # Collect the links.
-            break  # It worked, so stop retrying.
-        except PlaywrightError:  # The search failed.
-            logger.warning(
-                "Search attempt %d failed", attempt_number, exc_info=True
-            )  # Report it.
-            time.sleep(5 * attempt_number)  # Pause before trying again.
-    if document_urls is None:  # Did every attempt fail?
-        save_combination(
-            connection, root_family_id, doc_category_id, CombinationStatus.FAILED
-        )  # Mark it for the next run.
-        run_state["failures"] += 1  # Count the failure.
-        return  # Move to the next search.
-
-    with transaction(connection):  # Save the whole list in one fast transaction.
-        for document_url in document_urls:  # Register every link first.
-            connection.execute(
-                "INSERT OR IGNORE INTO documents (extracted_url, download_status, updated_at) "  # Add it only if it is new...
-                "VALUES (?, ?, ?)",  # ...with placeholders for its values.
-                (
-                    compact_url(document_url),
-                    DownloadStatus.DISCOVERED,
-                    int(time.time()),
-                ),
-            )  # It starts as discovered.
-            connection.execute(
-                "INSERT OR IGNORE INTO document_categories_map "  # Also record that it appeared in this search.
-                "SELECT document_id, ?, ? FROM documents WHERE extracted_url = ?",  # Look up its numeric key.
-                (root_family_id, doc_category_id, compact_url(document_url)),
-            )  # Values for the placeholders.
-    logger.info("Found %d links", len(document_urls))  # Report the number of links.
-
-    has_temporary_failure = False  # Tracks whether any document needs another try.
-    for document_number, document_url in enumerate(
-        document_urls, start=1
-    ):  # Handle the documents one at a time.
+) -> None:  # One pair.
+    previous = connection.execute(
+        "SELECT * FROM combination_runs WHERE root_family_id = ? AND doc_category_id = ?",  # Progress.
+        (root_family_id, doc_category_id),
+    ).fetchone()  # Row.
+    if previous:  # Seen before.
+        refresh_days = (
+            EMPTY_REFRESH_AFTER_DAYS
+            if previous["status"] == CombinationStatus.EMPTY
+            else REFRESH_AFTER_DAYS
+        )  # Age limit.
+    is_recent = previous is not None and not is_older_than(
+        previous["last_updated_at"], refresh_days
+    )  # Fresh?
+    if is_recent and previous["status"] in (
+        CombinationStatus.COMPLETED,
+        CombinationStatus.EMPTY,
+    ):  # Done.
+        logger.debug(
+            "Combination already done: %s/%s", root_family_id, doc_category_id
+        )  # Report.
+        return  # Nothing to do.
+    if is_recent and previous["total_links_found"]:  # Interrupted or partly failed.
+        document_urls = [
+            expand_url(row["extracted_url"])
+            for row in connection.execute(  # Restore links...
+                "SELECT extracted_url FROM documents JOIN document_categories_map USING (document_id) "  # ...from...
+                "WHERE root_family_id = ? AND doc_category_id = ? ORDER BY document_id",
+                (root_family_id, doc_category_id),
+            )
+        ]  # ...SQLite.
+        searched_at = previous["last_updated_at"]  # Keep the original search time.
+        logger.info(
+            "Resuming with %d stored links; no search needed", len(document_urls)
+        )  # Report.
+    else:  # Must search.
+        for attempt_number in range(1, MAXIMUM_ATTEMPTS + 1):  # Retries.
+            try:  # One attempt.
+                document_urls = collect_links(
+                    session, root_family_id, doc_category_id, run_state
+                )  # Search.
+                break  # Success.
+            except Exception as error:  # Any failure.
+                recover(session, attempt_number, error)  # Repair.
+        else:  # Every attempt failed.
+            run_state["failures"] += 1  # Report in exit code.
+            run_state["consecutive_failures"] += 1  # Streak.
+            if (
+                run_state["consecutive_failures"] >= MAXIMUM_CONSECUTIVE_FAILURES
+            ):  # Site unusable.
+                raise StopScraping("Searches and downloads keep failing")  # Stop.
+            return  # Try this pair next run.
+        searched_at = int(time.time())  # Search time.
+        with transaction(connection):  # Save the whole list at once.
+            for document_url in document_urls:  # Each link.
+                connection.execute(
+                    "INSERT OR IGNORE INTO documents (extracted_url, download_status, updated_at) "  # New only.
+                    "VALUES (?, ?, ?)",
+                    (compact_url(document_url), DownloadStatus.DISCOVERED, searched_at),
+                )  # Values.
+                connection.execute(
+                    "INSERT OR IGNORE INTO document_categories_map SELECT document_id, ?, ? "  # Mapping.
+                    "FROM documents WHERE extracted_url = ?",  # By address.
+                    (root_family_id, doc_category_id, compact_url(document_url)),
+                )  # Values.
+            save_combination(
+                connection,
+                root_family_id,
+                doc_category_id,
+                CombinationStatus.IN_PROGRESS,  # Checkpoint.
+                len(document_urls),
+                searched_at,
+            )  # Count and time.
+    has_failure = False  # Any retry needed?
+    for document_number, document_url in enumerate(document_urls, start=1):  # Each.
         logger.info(
             "Document %d of %d", document_number, len(document_urls)
-        )  # Show progress.
+        )  # Progress.
         if (
             process_document(session, connection, document_url, run_state)
             == DownloadStatus.FAILED
-        ):  # Process it and see whether it failed.
-            has_temporary_failure = True  # This search is not finished.
-            run_state["failures"] += 1  # Count it towards the total.
-            run_state[
-                "consecutive_failures"
-            ] += 1  # Count it towards the current streak.
-            if (
-                run_state["consecutive_failures"] >= MAXIMUM_CONSECUTIVE_FAILURES
-            ):  # Have too many failed in a row?
-                save_combination(
-                    connection,
-                    root_family_id,
-                    doc_category_id,
-                    CombinationStatus.FAILED,  # Mark the search for another run...
-                    len(document_urls),
-                )  # ...with its link count.
-                raise TooManyFailures(
-                    f"{MAXIMUM_CONSECUTIVE_FAILURES} documents failed in a row"
-                )  # Stop the whole run.
-        else:  # The document was handled.
-            run_state["consecutive_failures"] = 0  # So the streak ends.
-    if has_temporary_failure:  # Did anything fail temporarily?
-        status = CombinationStatus.FAILED  # Run this search again next time.
-    else:  # Otherwise it is finished.
-        status = (
-            CombinationStatus.COMPLETED if document_urls else CombinationStatus.EMPTY
-        )  # Choose completed or empty.
+        ):  # Failed.
+            has_failure = True  # Retry later.
+    status = (
+        CombinationStatus.FAILED
+        if has_failure  # Unfinished...
+        else CombinationStatus.COMPLETED if document_urls else CombinationStatus.EMPTY
+    )  # ...or finished.
     save_combination(
-        connection, root_family_id, doc_category_id, status, len(document_urls)
-    )  # Save the result.
+        connection,
+        root_family_id,
+        doc_category_id,
+        status,
+        len(document_urls),
+        searched_at,
+    )  # Record.
+    logger.info(
+        "Combination %s/%s: %s", root_family_id, doc_category_id, status.name
+    )  # Report.
+
+
+def reopen_combinations_with_missing_files(
+    connection,
+) -> None:  # Local check at startup.
+    for row in connection.execute(
+        "SELECT * FROM documents WHERE download_status = ?",
+        (DownloadStatus.DOWNLOADED,),
+    ).fetchall():  # Saved ones.
+        if not saved_file_matches(row):  # Deleted or damaged.
+            connection.execute(
+                "UPDATE combination_runs SET status = ? WHERE (root_family_id, doc_category_id) IN "  # Redo...
+                "(SELECT root_family_id, doc_category_id FROM document_categories_map WHERE document_id = ?)",  # ...its pairs.
+                (CombinationStatus.FAILED, row["document_id"]),
+            )  # Values.
 
 
 def run_catalog(
     session, connection, run_state: dict
-) -> None:  # Visits every product group and document type.
-    product_groups = discover_options(
-        session, None
-    )  # Read the product groups from the website.
-    if not product_groups:  # Was none found?
-        raise TooManyFailures(
-            "Could not read the product group list"
-        )  # There is nothing to do, so stop.
+) -> None:  # All groups, all types, in order.
+    product_groups = discover_options(session, connection, None)  # Groups.
+    if not product_groups:  # None.
+        raise StopScraping("Could not read the product group list")  # Stop.
     for group_number, (root_family_id, group_name) in enumerate(
         product_groups, start=1
-    ):  # Outer loop: one product group at a time.
+    ):  # Outer loop.
         logger.info(
             "Product group %d/%d: %s", group_number, len(product_groups), group_name
-        )  # Show progress.
-        connection.execute(
-            "INSERT INTO product_groups VALUES (?, ?) ON CONFLICT DO UPDATE SET "  # Save the group...
-            "product_group_name = excluded.product_group_name",
-            (root_family_id, group_name),
-        )  # ...or update its name.
-        document_types = discover_options(
-            session, root_family_id
-        )  # Read the document types for this group.
-        if not document_types:  # Could they not be read?
-            run_state["failures"] += 1  # Count that as a failure.
+        )  # Progress.
+        document_types = discover_options(session, connection, root_family_id)  # Types.
+        if not document_types:  # Failed.
+            run_state["failures"] += 1  # Do not report success.
         for type_number, (doc_category_id, type_name) in enumerate(
             document_types, start=1
-        ):  # Inner loop: one document type at a time.
+        ):  # Inner loop.
             logger.info(
                 "Document type %d/%d: %s", type_number, len(document_types), type_name
-            )  # Show progress.
-            connection.execute(
-                "INSERT INTO document_types VALUES (?, ?) ON CONFLICT DO UPDATE SET "  # Save the type...
-                "document_type_name = excluded.document_type_name",
-                (doc_category_id, type_name),
-            )  # ...or update its name.
-            previous_run = connection.execute(  # Look up earlier progress.
-                "SELECT status, last_updated_at FROM combination_runs WHERE root_family_id = ? AND doc_category_id = ?",  # Read its state and age.
-                (root_family_id, doc_category_id),
-            ).fetchone()  # For this pair only.
-            finished = (
-                CombinationStatus.COMPLETED,
-                CombinationStatus.EMPTY,
-            )  # The states that mean no work is left.
-            if (
-                previous_run
-                and previous_run["status"] in finished
-                and previous_run["last_updated_at"] > refresh_cutoff()
-            ):  # Was it finished recently?
-                logger.debug(
-                    "SQLite hit, combination %s/%s", root_family_id, doc_category_id
-                )  # Record the skip.
-                continue  # Go to the next type.
-            try:  # One bad search must not stop the others.
+            )  # Progress.
+            try:  # One pair must not stop the rest.
                 process_combination(
                     session, connection, root_family_id, doc_category_id, run_state
-                )  # Do the search and downloads.
-            except (PlaywrightError, OSError, sqlite3.Error):  # An unexpected problem.
+                )  # Work.
+            except StopScraping:  # Deliberate.
+                raise  # Pass on.
+            except Exception:  # Unexpected.
                 logger.exception(
                     "Combination failed: %s/%s", root_family_id, doc_category_id
-                )  # Report it in full.
-                save_combination(
-                    connection,
-                    root_family_id,
-                    doc_category_id,
-                    CombinationStatus.FAILED,
-                )  # Mark it for the next run.
-                run_state["failures"] += 1  # Count the failure.
+                )  # Report.
+                run_state["failures"] += 1  # Count.
 
 
-def main() -> None:  # The starting point of the program.
-    os.environ["DEBUG"] = "pw:api"  # Make Playwright print each action it performs.
+def request_stop(signal_number, frame) -> None:  # Treat "terminate" like Ctrl+C.
+    raise KeyboardInterrupt  # Runs the normal cleanup.
+
+
+def main() -> None:  # Entry point.
+    handler = ActivityHandler()  # Console only.
+    handler.setFormatter(
+        RedactingFormatter("%(asctime)s - %(levelname)s - %(funcName)s - %(message)s")
+    )  # Layout.
     logging.basicConfig(
-        level=logging.DEBUG,
-        stream=sys.stdout,  # Show all messages, including debug ones, on the console.
-        format="%(asctime)s - %(levelname)s - %(funcName)s - %(message)s",
-    )  # Each line shows time, level, function and message.
-    logger.info("Scraper starting")  # Announce the start.
-    DOWNLOAD_DIRECTORY.mkdir(
-        parents=True, exist_ok=True
-    )  # Create the PDFs folder if needed.
-    for leftover_path in DOWNLOAD_DIRECTORY.glob(
-        "*.part"
-    ):  # A crash can leave partial files behind.
-        logger.debug("Deleting partial file %s", leftover_path)  # Record the cleanup.
-        leftover_path.unlink()  # Delete them.
+        level=logging.DEBUG, handlers=[handler], force=True
+    )  # Debug level.
+    signal.signal(signal.SIGTERM, request_stop)  # Clean stop on kill.
+    threading.Thread(
+        target=watch_for_stall, args=(handler,), daemon=True
+    ).start()  # Detect freezes.
+    logger.info("Scraper starting")  # Report.
     run_state = {
         "failures": 0,
         "consecutive_failures": 0,
-    }  # Counters shared across the run.
-    connection, exit_code = None, 1  # No database yet, and assume failure.
-    try:  # Ensures cleanup happens.
-        connection = open_database()  # Open the database.
-        with sync_playwright() as playwright:  # Start Playwright.
-            session = BrowserSession(playwright)  # Create the browser manager.
-            try:  # Make sure the browser is closed.
-                run_catalog(session, connection, run_state)  # Do all the work.
-                exit_code = (
-                    1 if run_state["failures"] else 0
-                )  # Exit code 1 if anything failed.
-            finally:  # Runs however the work ends.
-                session.close()  # Close the browser.
-    except KeyboardInterrupt:  # The user pressed Ctrl+C.
-        logger.warning(
-            "Interrupted; run again to resume"
-        )  # Progress is saved, so a new run resumes.
-        exit_code = 130  # Standard exit code for Ctrl+C.
-    except TooManyFailures as error:  # Too many failures.
-        logger.error(
-            "Stopping: %s. Run again later to resume.", error
-        )  # Explain why the run stopped.
-    except Exception:  # Any other error.
-        logger.exception("Unexpected error")  # Show the full details.
-    finally:  # Final cleanup.
-        if connection is not None:  # Was the database opened?
-            close_database(connection)  # Shrink and close it.
+        "failed_urls": set(),
+        "incomplete": [],
+    }  # Run counters.
+    session, connection, exit_code = (
+        BrowserSession(),
+        None,
+        1,
+    )  # Browser starts only when needed.
+    try:  # Cleanup is guaranteed.
+        DOWNLOAD_DIRECTORY.mkdir(parents=True, exist_ok=True)  # PDF folder.
+        connection = open_database()  # Database and single-copy lock.
+        for leftover_path in DOWNLOAD_DIRECTORY.glob("*.part"):  # From a crash.
+            logger.debug("Deleting partial file %s", leftover_path.name)  # Report.
+            leftover_path.unlink()  # Delete.
+        reopen_combinations_with_missing_files(connection)  # Repair progress.
+        run_catalog(session, connection, run_state)  # Work.
+        exit_code = 1 if run_state["failures"] else 0  # Honest result.
+    except KeyboardInterrupt:  # Stopped by the user or system.
+        logger.warning("Interrupted; run again to resume")  # Report.
+        exit_code = 130  # Standard code.
+    except StopScraping as error:  # Deliberate stop.
+        logger.error("Stopping: %s", error)  # Reason.
+    except Exception:  # Unforeseen.
+        logger.exception("Unexpected error")  # Details.
+    finally:  # Always.
+        session.close()  # Browser.
+        if connection is not None:  # Opened.
+            connection.close()  # Releases the lock.
+        for message in run_state["incomplete"]:  # Cut-off searches.
+            logger.warning("Not all documents could be listed: %s", message)  # Remind.
         logger.info(
             "Finished with %d failures, exit code %d", run_state["failures"], exit_code
-        )  # Report the result.
-    sys.exit(exit_code)  # End with that exit code.
+        )  # Summary.
+    sys.exit(exit_code)  # Exit.
 
 
-if __name__ == "__main__":  # True when this file is run directly.
-    main()  # Start the program.
+if __name__ == "__main__":  # Run directly.
+    main()  # Start.
