@@ -19,7 +19,6 @@ import time  # Used for timestamps, deadlines and retry pauses.
 from contextlib import (
     contextmanager,
 )  # Turns a function into a "with" block, used for transactions.
-from datetime import datetime  # Reads the text timestamps found in an older database.
 from enum import (
     IntEnum,
 )  # Named numbers, so statuses take little space but stay readable.
@@ -80,7 +79,6 @@ MAXIMUM_ERROR_LENGTH = 200  # Error messages are cut to this length to save spac
 REFRESH_AFTER_DAYS = (
     28  # Searches and links older than this are checked again, about monthly.
 )
-DATABASE_VERSION = 2  # Version number of the database layout, stored inside the file.
 
 
 class DownloadStatus(IntEnum):  # The possible states of one document link.
@@ -95,7 +93,6 @@ class DownloadStatus(IntEnum):  # The possible states of one document link.
 class CombinationStatus(
     IntEnum
 ):  # The possible states of one product group and document type search.
-    PENDING = 0  # Not started.
     IN_PROGRESS = 1  # Started; a run stopped here will redo it.
     COMPLETED = 2  # Every document was handled.
     EMPTY = 3  # The search returned nothing.
@@ -108,7 +105,7 @@ TABLE_STATEMENTS = [  # The SQL that builds the database, run one statement at a
     """CREATE TABLE IF NOT EXISTS combination_runs (  -- One row of progress for each search.
         root_family_id INTEGER NOT NULL REFERENCES product_groups,  -- Product group; must exist in product_groups.
         doc_category_id INTEGER NOT NULL REFERENCES document_types,  -- Document type; must exist in document_types.
-        status INTEGER NOT NULL CHECK (status BETWEEN 0 AND 4),  -- A CombinationStatus number; other values are rejected.
+        status INTEGER NOT NULL CHECK (status BETWEEN 1 AND 4),  -- A CombinationStatus number; other values are rejected.
         total_links_found INTEGER NOT NULL DEFAULT 0,  -- How many links the search returned.
         last_updated_at INTEGER NOT NULL,  -- Seconds since 1970; decides when to search again.
         PRIMARY KEY (root_family_id, doc_category_id)) WITHOUT ROWID""",  # One row per pair, stored without a hidden extra key to save space.
@@ -231,95 +228,6 @@ def create_tables(
         connection.execute(statement)  # Run each one.
 
 
-def migrate_old_database(
-    connection: sqlite3.Connection,
-) -> None:  # Converts a database made by an earlier version, keeping all progress.
-    columns = [
-        column["name"] for column in connection.execute("PRAGMA table_info(documents)")
-    ]  # Read the column names of the existing documents table.
-    if "created_at" not in columns:  # Only the old layout has a created_at column.
-        return  # New or already converted, so there is nothing to do.
-    logger.info(
-        "Converting the old database to the smaller layout"
-    )  # Tell the user what is happening.
-    table_names = [
-        "product_groups",
-        "document_types",
-        "combination_runs",
-        "documents",
-        "document_categories_map",
-    ]  # The tables to rebuild, parents before children.
-    connection.execute(
-        "PRAGMA foreign_keys = OFF"
-    )  # Relationship checks must be off while tables are rebuilt.
-    with transaction(
-        connection
-    ):  # If anything fails, the old database stays as it was.
-        for table_name in table_names:  # Look at each old table.
-            connection.execute(
-                f"ALTER TABLE {table_name} RENAME TO old_{table_name}"
-            )  # Rename it out of the way.
-        create_tables(connection)  # Create the new, smaller tables.
-        connection.execute(
-            "INSERT INTO product_groups SELECT root_family_id, product_group_name FROM old_product_groups"
-        )  # Copy the product groups.
-        connection.execute(
-            "INSERT INTO document_types SELECT doc_category_id, document_type_name FROM old_document_types"
-        )  # Copy the document types.
-        for old_run in connection.execute(
-            "SELECT * FROM old_combination_runs"
-        ).fetchall():  # Read each old search record.
-            save_combination(
-                connection,
-                old_run["root_family_id"],
-                old_run["doc_category_id"],  # Save it again for the same pair.
-                CombinationStatus[old_run["status"].upper()],
-                old_run["total_links_found"],
-            )  # Convert the status word to its number and keep the link count.
-        for old_document in connection.execute(
-            "SELECT * FROM old_documents"
-        ).fetchall():  # Read each old document record.
-            checksum = old_document["sha256_checksum"]  # The old checksum is text.
-            status = DownloadStatus[
-                old_document["download_status"].upper()
-            ]  # Convert the status word to its number.
-            connection.execute(  # Insert the converted record.
-                "INSERT INTO documents VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)",  # NULL lets SQLite assign the numeric key.
-                (
-                    compact_url(old_document["extracted_url"]),
-                    compact_url(
-                        old_document["resolved_pdf_url"]
-                    ),  # Shorten both addresses.
-                    old_document["normalized_filename"],  # Keep the filename.
-                    (
-                        old_document["content_type"]
-                        if status == DownloadStatus.SKIPPED_NON_PDF
-                        else None
-                    ),  # Keep the content type only where it matters.
-                    old_document["file_size_bytes"],
-                    bytes.fromhex(checksum) if checksum else None,
-                    status,  # Keep the size and store the checksum as bytes.
-                    (old_document["error_message"] or "")[:MAXIMUM_ERROR_LENGTH]
-                    or None,  # Shorten any error message.
-                    int(datetime.fromisoformat(old_document["updated_at"]).timestamp()),
-                ),
-            )  # Convert the text date to seconds.
-        for old_mapping in connection.execute(
-            "SELECT * FROM old_document_categories_map"
-        ).fetchall():  # Read each old appearance record.
-            connection.execute(  # Insert it in the new form.
-                "INSERT OR IGNORE INTO document_categories_map "  # Skip anything already there.
-                "SELECT document_id, ?, ? FROM documents WHERE extracted_url = ?",  # Look up the document's numeric key from its address.
-                (
-                    old_mapping["root_family_id"],
-                    old_mapping["doc_category_id"],
-                    compact_url(old_mapping["extracted_url"]),
-                ),
-            )  # The values for the three placeholders.
-        for table_name in reversed(table_names):  # Remove children before parents.
-            connection.execute(f"DROP TABLE old_{table_name}")  # Delete the old table.
-
-
 def open_database() -> sqlite3.Connection:  # Opens the database file and prepares it.
     connection = sqlite3.connect(
         DATABASE_PATH, isolation_level=None
@@ -332,14 +240,10 @@ def open_database() -> sqlite3.Connection:  # Opens the database file and prepar
     ):  # DELETE mode keeps everything in one file, and FULL protects it in a power cut.
         connection.execute(f"PRAGMA {pragma}")  # Apply each setting.
         logger.debug("Applied PRAGMA %s", pragma)  # Record it.
-    migrate_old_database(connection)  # Upgrade an old layout first.
     connection.execute(
         "PRAGMA foreign_keys = ON"
     )  # Reject rows that point to missing records.
     create_tables(connection)  # Create anything that does not exist yet.
-    connection.execute(
-        f"PRAGMA user_version = {DATABASE_VERSION}"
-    )  # Store the layout version in the file.
     return connection  # Give the ready connection to the caller.
 
 
