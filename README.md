@@ -61,6 +61,7 @@ Welcome! 👋 This project is a friendly, community guide to the technical docum
 33. [❓ FAQ](#faq)
 34. [🤝 Contributing](#contributing)
 35. [🌈 A final word](#a-final-word)
+36. [🚀 Step-by-Step Getting Started Guide](#step-by-step-getting-started-guide)
 
 ---
 
@@ -2183,3 +2184,39 @@ Every engineer was once a beginner staring at a page that made no sense. Pick on
 **Happy learning, repairing and building!** ⚡📚🔧
 
 [⬆️ Back to contents](#contents)
+
+---
+
+## 🚀 Step-by-Step Getting Started Guide
+
+Follow these steps to clone the archive and run the collector headlessly on a server without a desktop environment.
+
+### 🖥️ Run Headlessly on a Server (No Desktop)
+
+```bash
+# Start a persistent session on the server
+tmux new -s hikvision-archive
+
+# Clone the repository and enter the directory
+git clone --depth 1 https://github.com/PrajwalKoirala638/ti-com-documentation
+cd ti-com-documentation
+
+# Create and activate the virtual environment
+python3 -m venv .venv
+source .venv/bin/activate
+
+pip install -r requirements.txt
+pip install playwright pymupdf
+playwright install-deps
+playwright install chromium
+
+# Run the collector headlessly (or wrap with xvfb-run if a virtual display is needed)
+python3 main.py
+
+# Optional virtual framebuffer fallback:
+xvfb-run -a python3 main.py
+```
+
+[⬆️ Back to contents](#contents)
+
+---
