@@ -11,6 +11,7 @@ import hashlib  # Computes SHA-256 checksums so each saved file can be identifie
 import json  # Writes the Chromium preference file, which is JSON.
 import logging  # Prints progress and errors to the console.
 import mimetypes  # Guesses a file's content type from its name.
+import os  # Sets the environment variable for Playwright's own logging.
 import re  # Pattern matching for addresses and filenames.
 import sqlite3  # The built-in database that stores all progress.
 import sys  # Gives access to console output and the process exit code.
@@ -143,6 +144,56 @@ class PermanentDocumentError(
     """The document no longer exists."""
 
 
+def log_browser_events(context) -> None:  # Reports everything the browser does.
+    context.on(
+        "console",
+        lambda message: logger.debug(
+            "Browser console [%s]: %s", message.type, message.text
+        ),
+    )  # Page messages.
+    context.on(
+        "weberror",
+        lambda web_error: logger.debug("Page script error: %s", web_error.error),
+    )  # Page crashes in JavaScript.
+    context.on(
+        "request",
+        lambda request: logger.debug("Request: %s %s", request.method, request.url),
+    )  # Everything requested.
+    context.on(
+        "response",
+        lambda response: logger.debug("Response: %d %s", response.status, response.url),
+    )  # Every reply.
+    context.on(
+        "requestfailed",
+        lambda request: logger.debug(
+            "Request failed: %s %s", request.url, request.failure
+        ),
+    )  # Network errors.
+
+    def log_page_events(page: Page) -> None:  # Attaches listeners to one tab.
+        logger.debug("Tab opened")  # Record the new tab.
+        page.on(
+            "framenavigated",
+            lambda frame: (
+                logger.debug("URL changed: %s", frame.url)  # Report address changes...
+                if frame == page.main_frame
+                else None
+            ),
+        )  # ...of the main page only.
+        page.on(
+            "download",
+            lambda download: logger.debug("Download event: %s", download.url),
+        )  # A file arrived.
+        page.on(
+            "close", lambda closed_page: logger.debug("Tab closed")
+        )  # The tab went away.
+
+    context.on("page", log_page_events)  # Apply to every new tab.
+    context.on(
+        "close", lambda closed_context: logger.debug("Browser context closed")
+    )  # The browser went away.
+
+
 class BrowserSession:  # Looks after the browser so one crash does not ruin the run.
     """Owns Chromium and replaces it if it crashes or is closed."""
 
@@ -178,6 +229,7 @@ class BrowserSession:  # Looks after the browser so one crash does not ruin the 
         self.context.set_default_timeout(
             PAGE_TIMEOUT_MILLISECONDS
         )  # Apply the time limit to actions and navigation.
+        log_browser_events(self.context)  # Start reporting browser activity.
 
     def new_page(
         self,
@@ -229,10 +281,14 @@ def create_tables(
 
 
 def open_database() -> sqlite3.Connection:  # Opens the database file and prepares it.
+    logger.debug("Opening database %s", DATABASE_PATH)  # Report the file used.
     connection = sqlite3.connect(
         DATABASE_PATH, isolation_level=None
     )  # Open or create the file; transactions are started explicitly.
     connection.row_factory = sqlite3.Row  # Allows columns to be read by name.
+    connection.set_trace_callback(
+        lambda statement: logger.debug("SQL: %s", statement)
+    )  # Log every statement.
     for pragma in (
         "journal_mode = DELETE",
         "synchronous = FULL",
@@ -257,6 +313,7 @@ def close_database(
             "Could not compact the database", exc_info=True
         )  # Report it; the data is still safe.
     connection.close()  # Close the file.
+    logger.debug("Database closed")  # Confirm.
 
 
 def compact_url(
@@ -345,6 +402,7 @@ def saved_file_matches(
     ):  # Is there no record or no filename?
         return False  # Then there is nothing to match.
     path = DOWNLOAD_DIRECTORY / row["normalized_filename"]  # Where the file should be.
+    logger.debug("Checking saved file %s", path)  # Record the disk check.
     return is_valid_pdf_file(path) and row["file_size_bytes"] in (
         None,
         path.stat().st_size,
@@ -362,6 +420,9 @@ def build_normalized_filename(
     ).strip(
         "_"
     )  # Turn each run of other characters into one underscore and trim the ends.
+    logger.debug(
+        "Normalizing filename from %s", original_name
+    )  # Show the starting name.
     return f"{filename_stem[:150].rstrip('_') or 'document'}.pdf"  # Limit the length and fall back to "document" if nothing is left.
 
 
@@ -385,19 +446,27 @@ def choose_filename(
             )  # Use it if it is free or already belongs to this link...
             or owner["resolved_pdf_url"] == compact_url(resolved_pdf_url)
         ):  # ...or belongs to a link that leads to the same file.
+            logger.debug(
+                "Chosen filename: %s", candidate_filename
+            )  # Record the result.
             return candidate_filename  # This name is safe.
+        logger.debug(
+            "Filename already used: %s", candidate_filename
+        )  # Record the collision.
         suffix_number += 1  # Otherwise try the next number.
         candidate_filename = f"{base_filename.removesuffix('.pdf')}_{suffix_number}.pdf"  # Add the number before ".pdf".
 
 
 def calculate_sha256(path: Path) -> bytes:  # Calculates a file's checksum.
     with path.open("rb") as pdf_file:  # Open it for reading bytes.
+        logger.debug("Calculating checksum of %s", path)  # Record the work.
         return hashlib.file_digest(
             pdf_file, "sha256"
         ).digest()  # Read it in pieces and return the 32-byte result.
 
 
 def wait_for_page_to_settle(page: Page) -> None:  # Waits for a page to finish loading.
+    logger.debug("Waiting for page to load: %s", page.url)  # Record the wait.
     page.wait_for_load_state("load")  # Wait for the page's load event.
     try:  # Some pages never stop making requests.
         page.wait_for_load_state(
@@ -410,6 +479,7 @@ def wait_for_page_to_settle(page: Page) -> None:  # Waits for a page to finish l
 def select_dropdown_value(
     page: Page, selector: str, value: str
 ) -> None:  # Chooses a dropdown value the way a user would.
+    logger.debug("Waiting for option %s in %s", value, selector)  # Record the wait.
     page.wait_for_function(  # Wait until the browser reports that the option can be chosen.
         """([selector, value]) => {  // This JavaScript receives the selector and value.
             const dropdown = document.querySelector(selector);  // Find the dropdown.
@@ -451,6 +521,7 @@ def read_options(
     ).evaluate_all(  # Read all of its options.
         "items => items.filter(item => !item.disabled).map(item => [item.value, item.textContent.trim()])"
     )  # Keep enabled ones as number and name pairs.
+    logger.debug("Options in %s: %s", selector, options)  # Show every choice found.
     return [
         (value, name) for value, name in options if value.isdigit()
     ]  # The placeholder has no positive number, so it is dropped.
@@ -487,6 +558,7 @@ def collect_links(
             search_form = page.locator("form").filter(
                 has=page.locator("#productsList")
             )  # Find the form that holds these dropdowns, not the site header search.
+            logger.debug("Clicking the Search button")  # Record the click.
             search_form.locator(
                 'input[type="submit"], input[value="Search"], button:has-text("Search"), '  # Look for the Search button in its possible forms...
                 'a:has-text("Search")'
@@ -501,6 +573,7 @@ def collect_links(
             view_all_link.wait_for(
                 state="attached", timeout=10_000
             )  # It can appear late, so wait for it.
+            logger.debug("Clicking View All Results")  # Record the click.
             view_all_link.click()  # Click it.
             page.wait_for_url(
                 re.compile("litCount=all")
@@ -537,6 +610,9 @@ def collect_links(
                 state="attached", timeout=FIRST_RESULT_TIMEOUT_MILLISECONDS
             )  # Wait for the first one.
         except PlaywrightTimeoutError:  # None appeared.
+            logger.debug(
+                "No document links on %s", page.url
+            )  # Explain the empty result.
             return []  # Report an empty result.
         deadline = (
             time.monotonic() + RESULTS_TIMEOUT_SECONDS
@@ -550,6 +626,9 @@ def collect_links(
                 raise PlaywrightError(
                     "Results list never stopped changing"
                 )  # Fail rather than save a partial list.
+            logger.debug(
+                "Waiting for the result list to stop growing"
+            )  # Record the wait.
             current_count = links.count()  # Count the links now.
             unchanged_checks = (
                 unchanged_checks + 1 if current_count == previous_count else 0
@@ -582,6 +661,9 @@ def collect_links(
                 )  # ...keeping the query and dropping the page anchor.
                 document_urls[document_url] = None  # Remember it once.
                 logger.debug("Extracted URL: %s", document_url)  # Record it.
+        logger.debug(
+            "Collected %d unique links", len(document_urls)
+        )  # Report the total.
         return list(document_urls)  # Return the addresses.
     finally:  # Runs after success or failure.
         close_page(page)  # Close the tab.
@@ -633,6 +715,9 @@ def discard_download(
 ) -> None:  # Deletes Playwright's temporary copy of a download.
     try:  # Cleanup must never fail a document.
         download.cancel()  # Stop it if it is still transferring.
+        logger.debug(
+            "Removing temporary download %s", download.url
+        )  # Record the cleanup.
         download.delete()  # Delete the temporary file so they do not pile up.
     except PlaywrightError:  # There was nothing to remove.
         logger.debug("Temporary download already removed")  # That is harmless.
@@ -661,6 +746,9 @@ def fetch_document(
         if any(
             saved_file_matches(alias) for alias in aliases
         ):  # Is one of those files still intact?
+            logger.debug(
+                "Duplicate of a saved file: %s", document_url
+            )  # Record the skip.
             save_document(
                 connection,
                 document_url,
@@ -824,6 +912,9 @@ def process_document(
             )  # ...and why.
             logger.debug("Traceback", exc_info=True)  # Full details for debugging.
             if attempt_number < MAXIMUM_ATTEMPTS:  # Is another attempt left?
+                logger.debug(
+                    "Retrying in %d seconds", 5 * attempt_number
+                )  # Announce the pause.
                 time.sleep(5 * attempt_number)  # Wait a little longer each time.
         finally:  # Runs after every attempt.
             if page is not None:  # Was a tab opened?
@@ -1030,6 +1121,7 @@ def run_catalog(
 
 
 def main() -> None:  # The starting point of the program.
+    os.environ["DEBUG"] = "pw:api"  # Make Playwright print each action it performs.
     logging.basicConfig(
         level=logging.DEBUG,
         stream=sys.stdout,  # Show all messages, including debug ones, on the console.
@@ -1042,6 +1134,7 @@ def main() -> None:  # The starting point of the program.
     for leftover_path in DOWNLOAD_DIRECTORY.glob(
         "*.part"
     ):  # A crash can leave partial files behind.
+        logger.debug("Deleting partial file %s", leftover_path)  # Record the cleanup.
         leftover_path.unlink()  # Delete them.
     run_state = {
         "failures": 0,
