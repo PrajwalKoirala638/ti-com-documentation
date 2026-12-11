@@ -2187,6 +2187,8 @@ Every engineer was once a beginner staring at a page that made no sense. Pick on
 
 ---
 
+<a id="step-by-step-getting-started-guide"></a>
+
 ## 🚀 Step-by-Step Getting Started Guide
 
 Follow these steps to clone the archive and run the collector headlessly on a server without a desktop environment.
