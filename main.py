@@ -7,7 +7,6 @@ Run it again to resume. A saved PDF is never requested again. Search results old
 than REFRESH_AFTER_DAYS are read again to find newly listed documents.
 """
 
-import asyncio  # Puts a time limit on Playwright calls that have none.
 import hashlib  # SHA-256 checksums.
 import json  # Writes the Chromium preference file.
 import logging  # Console logging.
@@ -194,19 +193,6 @@ def watch_for_stall(handler: ActivityHandler) -> None:  # Runs in its own thread
 # ----------------------------------------------------------------------------
 # Browser
 # ----------------------------------------------------------------------------
-def run_with_time_limit(
-    playwright_object, awaitable
-):  # Time limit for calls that have no timeout option.
-    try:  # Playwright's sync objects can run one of their own coroutines.
-        return playwright_object._sync(
-            asyncio.wait_for(awaitable, MAXIMUM_TIMEOUT_SECONDS)
-        )  # Internal API, tested with 1.63.
-    except asyncio.TimeoutError as error:  # The limit passed.
-        raise PlaywrightTimeoutError(
-            f"No response within {MAXIMUM_TIMEOUT_SECONDS} seconds"
-        ) from error  # Handle like any timeout.
-
-
 class BrowserSession:  # Owns Playwright, Chromium and the one working tab.
     def __init__(self) -> None:  # Nothing starts until a page is needed.
         self.playwright = None  # Driver.
@@ -319,9 +305,7 @@ class BrowserSession:  # Owns Playwright, Chromium and the one working tab.
         bad_page, self.page = self.page, None  # Forget it first.
         try:  # It may be unresponsive.
             if bad_page is not None and not bad_page.is_closed():  # Still open.
-                run_with_time_limit(
-                    bad_page, bad_page._impl_obj.close()
-                )  # Close within the limit.
+                bad_page.close()  # Close tab via public API.
         except Exception:  # Closing failed.
             logger.debug(
                 "Tab could not be closed", exc_info=True
@@ -334,9 +318,7 @@ class BrowserSession:  # Owns Playwright, Chromium and the one working tab.
     def close(self) -> None:  # Release everything, even if parts are already dead.
         if self.context is not None:  # Browser exists.
             try:  # It may be dead or hung.
-                run_with_time_limit(
-                    self.context, self.context._impl_obj.close()
-                )  # Close it.
+                self.context.close()  # Close context via public API.
                 logger.info("Chromium closed")  # Report.
             except Exception:  # Any failure.
                 logger.debug("Browser did not close cleanly", exc_info=True)  # Record.
@@ -689,10 +671,8 @@ def start_pdf_download(
 
 def discard_download(download: Download) -> None:  # Free temporary disk space.
     try:  # Cleanup must not fail the document.
-        run_with_time_limit(download, download._impl_obj.cancel())  # Stop it.
-        run_with_time_limit(
-            download, download._impl_obj.delete()
-        )  # Delete the temporary copy.
+        download.cancel()  # Stop it via public API.
+        download.delete()  # Delete the temporary copy via public API.
     except Exception:  # Nothing to delete.
         logger.debug("Temporary download not removed", exc_info=True)  # Record.
 
@@ -736,9 +716,7 @@ def fetch_document(
             partial_path = destination.with_suffix(".part")  # Temporary name.
             try:  # Remove leftovers on failure.
                 logger.info("Downloading %s", destination.name)  # Report.
-                run_with_time_limit(
-                    download, download._impl_obj.save_as(partial_path)
-                )  # At most three minutes.
+                download.save_as(partial_path)  # Save via public API.
                 if not is_valid_pdf_file(partial_path):  # Wrong or incomplete.
                     with partial_path.open("rb") as partial_file:  # Look at it.
                         header = partial_file.read(1024)  # Start.
@@ -906,13 +884,9 @@ def read_options(
         "return list && !list.disabled && list.options.length > 1; }",
         arg=selector,
     )  # ...real choices.
-    locator = page.locator(f"{selector} option")  # All options.
-    options = run_with_time_limit(
-        locator,
-        locator._impl_obj.evaluate_all(  # Read with a limit.
-            "items => items.filter(item => !item.disabled).map(item => [item.value, item.textContent.trim()])"
-        ),
-    )  # Pairs.
+    options = page.locator(f"{selector} option").evaluate_all(
+        "items => items.filter(item => !item.disabled).map(item => [item.value, item.textContent.trim()])"
+    )  # Pairs via public API.
     return [
         (value, name) for value, name in options if value.isdigit()
     ]  # Drop the placeholder.
@@ -1006,7 +980,7 @@ def load_results(
             f"HTTP {response.status} for results page"
         )  # Not an empty result.
     page.wait_for_load_state("load")  # Finish loading.
-    title = run_with_time_limit(page, page._impl_obj.title())  # Page title.
+    title = page.title()  # Page title via public API.
     if (
         "/results" not in page.url or "access denied" in title.lower()
     ):  # Redirected or blocked.
@@ -1031,12 +1005,9 @@ def load_results(
         )  # Streak.
         previous_count = current_count  # Remember.
         page.wait_for_timeout(1_500)  # Poll.
-    link_targets = run_with_time_limit(
-        links,
-        links._impl_obj.evaluate_all(  # All addresses...
-            "items => items.map(item => item.getAttribute('href'))"
-        ),
-    )  # ...at once.
+    link_targets = links.evaluate_all(
+        "items => items.map(item => item.getAttribute('href'))"
+    )  # All addresses via public API.
     body_text = page.locator("body").inner_text()  # Visible text.
     counts = re.search(
         r"Showing\s+([\d,]+)\s+of\s+([\d,]+)\s+results", body_text
