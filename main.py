@@ -43,6 +43,9 @@ ALLOWED_DOMAIN = "ti.com"  # Links elsewhere are ignored.
 LOGIN_HOST = "login.ti.com"  # Reaching this host means the file is restricted.
 DOCUMENT_URL_SCHEME = "https"  # Scheme for extracted links.
 DOCUMENT_LINK_SELECTOR = 'a[href*="/lit/"]'  # Literature links.
+GROUP_SELECTOR = "#productsList"  # Product group dropdown.
+TYPE_SELECTOR = "#docCategoryIdList"  # Document type dropdown.
+FAMILY_SELECTOR = '#familyIdList, select[name="familyId"], #familyId'  # Sub-family dropdown; the real one is not certain, so several are tried.
 DATABASE_PATH = (
     SCRIPT_DIRECTORY / "ti_techdoc_catalog.sqlite3"
 )  # The single database file.
@@ -52,6 +55,10 @@ MAXIMUM_TIMEOUT_SECONDS = 180  # No single wait is longer than three minutes.
 PAGE_TIMEOUT_MILLISECONDS = (
     MAXIMUM_TIMEOUT_SECONDS * 1000
 )  # Navigation and element limit.
+OPTIONAL_DROPDOWN_TIMEOUT_MILLISECONDS = (
+    20_000  # A dropdown that may not exist is not waited for long.
+)
+LIKELY_RESULT_CAP = 1000  # TI cuts result lists at about this many links.
 DOWNLOAD_START_TIMEOUT_SECONDS = 90  # Limit for a link to produce a download.
 FIRST_RESULT_TIMEOUT_MILLISECONDS = 30_000  # No link by then means no results.
 REFRESH_AFTER_DAYS = 28  # Age at which search results are read again.
@@ -876,51 +883,95 @@ def process_document(
 # ----------------------------------------------------------------------------
 # Catalog
 # ----------------------------------------------------------------------------
+def describe_selects(page: Page) -> list:  # What dropdowns does the page really have?
+    try:  # The page may be mid-navigation.
+        return page.evaluate(
+            "() => [...document.querySelectorAll('select')].map(list => "
+            "[list.id, list.name, list.disabled, list.options.length])"
+        )  # Id, name, disabled, option count.
+    except PlaywrightError:  # Could not look.
+        return []  # Nothing to show.
+
+
 def read_options(
-    page: Page, selector: str
+    page: Page, selector: str, timeout_milliseconds: int = PAGE_TIMEOUT_MILLISECONDS
 ) -> list[tuple[str, str]]:  # Dropdown choices.
     page.wait_for_function(
         "selector => { const list = document.querySelector(selector); "  # Wait for...
         "return list && !list.disabled && list.options.length > 1; }",
         arg=selector,
+        timeout=timeout_milliseconds,
     )  # ...real choices.
-    options = page.locator(f"{selector} option").evaluate_all(
-        "items => items.filter(item => !item.disabled).map(item => [item.value, item.textContent.trim()])"
-    )  # Pairs via public API.
+    options = page.evaluate(
+        "selector => [...document.querySelector(selector).options]"  # The first matching list.
+        ".filter(item => !item.disabled).map(item => [item.value, item.textContent.trim()])",
+        selector,
+    )  # Pairs; also works for a selector that lists several alternatives.
     return [
         (value, name) for value, name in options if value.isdigit()
     ]  # Drop the placeholder.
 
 
+def choose_option(
+    page: Page, selector: str, value: str
+) -> None:  # Pick a dropdown value and run the page's handlers.
+    dropdown = page.locator(selector).first  # The control.
+    if dropdown.is_visible():  # Normal control.
+        dropdown.select_option(value=value)  # Choose; runs the page's handler.
+    else:  # Hidden by a custom control.
+        dropdown.evaluate(
+            "(list, value) => { list.value = value; "  # Set the value...
+            "list.dispatchEvent(new Event('change', { bubbles: true })); }",
+            value,
+        )  # ...and notify.
+    try:  # Dependent lists may reload in the background.
+        page.wait_for_load_state("networkidle", timeout=10_000)  # Brief wait.
+    except PlaywrightTimeoutError:  # Analytics never stop.
+        logger.debug("Network still busy; continuing")  # Continue.
+
+
 def read_dropdown(
-    session, root_family_id: str | None, selector: str = "#docCategoryIdList"
+    session,
+    root_family_id: str | None,
+    selector: str = TYPE_SELECTOR,
+    doc_category_id: str | None = None,
 ) -> list[tuple[str, str]]:  # Read from the website.
+    is_optional = selector != TYPE_SELECTOR  # Sub-families may not be offered.
     for attempt_number in range(1, MAXIMUM_ATTEMPTS + 1):  # Retries.
         try:  # One attempt.
             page = session.get_page()  # Tab.
             page.goto(START_PAGE_URL, wait_until="domcontentloaded")  # Form.
             if root_family_id is None:  # Group list.
-                return read_options(page, "#productsList")  # Read it.
-            read_options(page, "#productsList")  # Wait for the form.
-            dropdown = page.locator("#productsList")  # Group dropdown.
-            if dropdown.is_visible():  # Normal control.
-                dropdown.select_option(
-                    value=root_family_id
-                )  # Choose; runs the page's handler.
-            else:  # Hidden by a custom control.
-                dropdown.evaluate(
-                    "(list, value) => { list.value = value; "  # Set the value...
-                    "list.dispatchEvent(new Event('change', { bubbles: true })); }",
-                    root_family_id,
-                )  # ...and notify.
-            try:  # Types may reload in the background.
-                page.wait_for_load_state("networkidle", timeout=10_000)  # Brief wait.
-            except PlaywrightTimeoutError:  # Analytics never stop.
-                logger.debug("Network still busy; continuing")  # Continue.
+                return read_options(page, GROUP_SELECTOR)  # Read it.
+            read_options(page, GROUP_SELECTOR)  # Wait for the form.
+            choose_option(page, GROUP_SELECTOR, root_family_id)  # Choose the group.
+            if is_optional:  # The family list may depend on the document type too.
+                if doc_category_id is not None:  # A type is known.
+                    try:  # The type list fills in after the group is chosen.
+                        read_options(
+                            page, TYPE_SELECTOR, OPTIONAL_DROPDOWN_TIMEOUT_MILLISECONDS
+                        )  # Wait for it.
+                        choose_option(
+                            page, TYPE_SELECTOR, doc_category_id
+                        )  # Choose the type.
+                    except PlaywrightTimeoutError:  # No type list.
+                        logger.debug("Type list did not fill in; continuing")  # Go on.
+                try:  # Wait briefly for the family list.
+                    return read_options(
+                        page, selector, OPTIONAL_DROPDOWN_TIMEOUT_MILLISECONDS
+                    )  # Families.
+                except PlaywrightTimeoutError:  # Not offered.
+                    logger.warning(
+                        "No sub-family dropdown appeared for group %s. Dropdowns on the page "
+                        "(id, name, disabled, options): %s",
+                        root_family_id,
+                        describe_selects(page),
+                    )  # Show what exists so the selector can be fixed.
+                    return []  # Do not retry; the page simply has none.
             if page.locator(selector).count() == 0:  # The page has no such dropdown.
                 logger.warning("Dropdown %s was not found", selector)  # Report.
                 return []  # Nothing to read.
-            return read_options(page, selector)  # Types or sub-families.
+            return read_options(page, selector)  # Types.
         except Exception as error:  # Any failure.
             recover(session, attempt_number, error)  # Repair.
     return []  # Failed.
@@ -1044,6 +1095,14 @@ def load_results(
             document_urls[document_url] = None  # Once.
             logger.debug("Discovered: %s", document_url)  # Report.
     missing_count = max(0, total_count - shown_count)  # Documents the page left out.
+    if (
+        missing_count == 0 and len(document_urls) >= LIKELY_RESULT_CAP
+    ):  # Text not found.
+        logger.warning(
+            "%d links and no readable total; assuming TI cut the list off",
+            len(document_urls),
+        )  # Report.
+        missing_count = 1  # Forces the sub-family search; a shortfall is reported.
     return (
         list(document_urls),
         len(document_urls) + missing_count,
@@ -1064,16 +1123,24 @@ def collect_links(
         total_count,
     )  # Report.
     found = dict.fromkeys(document_urls)  # Ordered and unique.
-    for family_id, family_name in read_dropdown(
-        session, root_family_id, 'select[name="familyId"]'
-    ):  # Narrower searches.
-        if family_id != root_family_id:  # The whole group is already read.
-            logger.info("Searching sub-family %s", family_name)  # Progress.
+    families = read_dropdown(
+        session, root_family_id, FAMILY_SELECTOR, doc_category_id
+    )  # Narrower searches; empty if the page offers none.
+    for family_id, family_name in families:  # Each sub-family.
+        if family_id == root_family_id:  # The whole group is already read.
+            continue  # Skip.
+        logger.info("Searching sub-family %s", family_name)  # Progress.
+        try:  # One sub-family must not lose the others.
             found.update(
                 dict.fromkeys(
                     load_results(session, root_family_id, family_id, doc_category_id)[0]
                 )
             )  # Merge.
+        except Exception as error:  # Any failure.
+            logger.warning("Sub-family %s failed: %s", family_name, error)  # Report.
+            run_state["incomplete"].append(
+                f"group {root_family_id}, type {doc_category_id}: sub-family {family_name} failed"
+            )  # Remember.
     if len(found) < total_count:  # Some are still out of reach.
         message = f"group {root_family_id}, type {doc_category_id}: found {len(found)} of {total_count}"  # Describe.
         logger.warning("Incomplete results for %s", message)  # Report now.
