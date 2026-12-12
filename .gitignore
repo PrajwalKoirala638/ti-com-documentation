@@ -241,9 +241,9 @@ cython_debug/
 # ==============================================================================
 # OS-generated files
 # ==============================================================================
-.DS_Store
-.AppleDouble
-.LSOverride
+*.DS_Store
+*.AppleDouble
+*.LSOverride
 ._*
 Thumbs.db
 ehthumbs.db
@@ -258,3 +258,4 @@ $RECYCLE.BIN/
 # Ruff / pip cache, scratch files and archives created by local runs
 *.egg-link
 *.whl
+chromium_profile/
